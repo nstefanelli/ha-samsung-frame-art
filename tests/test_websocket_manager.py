@@ -161,7 +161,7 @@ class TestReconnectTeardown:
         assert manager.is_connected is False
         assert first_remote.closed is False  # this is the leak being tested
 
-        # Next connect (the reconnect_if_stale path) must clean up first
+        # Next connect must clean up the dead session first
         assert await manager.connect() is True
         assert first_remote.closed is True
         assert first_art.closed is True

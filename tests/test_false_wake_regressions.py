@@ -9,7 +9,6 @@ import pytest
 
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from samsung_frame_art_v2.api.websocket import WebSocketConfig, WebSocketManager
 from samsung_frame_art_v2.const import ArtModeStatus, TVState
 from samsung_frame_art_v2.core.state_machine import (
     StateEvent,
@@ -507,21 +506,3 @@ class TestArtEventHardening:
         coordinator._check_and_fire_triggers()
 
         assert fired == []
-
-
-class TestWebSocketEfficiency:
-    """Quiet healthy sessions are not churned solely because time elapsed."""
-
-    @pytest.mark.asyncio
-    async def test_quiet_connected_session_is_not_reconnected(self) -> None:
-        manager = WebSocketManager(
-            _build_hass(),
-            WebSocketConfig(host="192.168.1.100", stale_threshold=1),
-        )
-        manager._is_connected = True
-        manager._last_activity = time.monotonic() - 60
-        manager.reconnect = AsyncMock(return_value=True)
-
-        assert manager.is_stale is True
-        assert await manager.reconnect_if_stale() is True
-        manager.reconnect.assert_not_awaited()

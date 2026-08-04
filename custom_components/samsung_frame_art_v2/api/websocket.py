@@ -476,17 +476,6 @@ class WebSocketManager:
             await self._async_disconnect(notify=False)
             return await self._async_connect()
 
-    async def reconnect_if_stale(self) -> bool:
-        """Connect only when disconnected.
-
-        Recv-loop monitoring and WebSocket ping/pong already detect dead
-        sessions. Elapsed quiet time is not a failure signal for a Frame TV
-        and must not churn two healthy sessions every 30 minutes.
-        """
-        if not self._is_connected:
-            return await self.connect()
-        return True
-
     def _remote_transport_ready(self, what: str) -> bool:
         """Check transport truth before touching the remote client.
 

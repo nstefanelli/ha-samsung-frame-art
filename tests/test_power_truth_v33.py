@@ -890,6 +890,55 @@ class TestCommandPaths:
         coordinator._ws_manager.send_key.assert_awaited_once_with("KEY_POWER")
 
     @pytest.mark.asyncio
+    async def test_art_enable_never_sends_key_power_from_standby(self) -> None:
+        """The enable path has the same STANDBY hazard as power-off.
+
+        Entering art mode is KEY_POWER on a fully-on panel, so a dark TV
+        reporting STANDBY ("off-or-art") must not be toggled: KEY_POWER there
+        turns the panel fully ON. Reachable from switch.art_mode turn_on,
+        button.enter_art_mode and select_source("Art Mode").
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+
+        await coordinator.async_set_art_mode(True)
+
+        coordinator._ws_manager.send_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_art_enable_sends_key_power_from_a_confirmed_on_tv(
+        self,
+    ) -> None:
+        """The one state where the art toggle is right: confirmed fully on."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+        assert coordinator.art_mode_status == ArtModeStatus.OFF
+
+        await coordinator.async_set_art_mode(True)
+
+        coordinator._ws_manager.send_key.assert_awaited_once_with("KEY_POWER")
+
+    @pytest.mark.asyncio
+    async def test_art_enable_is_a_noop_when_already_in_art_mode(self) -> None:
+        """Unchanged behaviour: enabling art mode from art mode does nothing."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+
+        await coordinator.async_set_art_mode(True)
+
+        coordinator._ws_manager.send_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_photo_filter_routes_through_art_api(self) -> None:
         coordinator = _build_coordinator()
         coordinator._art_api = MagicMock()

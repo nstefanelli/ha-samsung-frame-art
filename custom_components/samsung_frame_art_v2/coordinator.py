@@ -1794,11 +1794,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         current_in_art_mode = self.art_mode_status == ArtModeStatus.ON
         tv_is_off = self.tv_state == TVState.OFF
 
-        if tv_is_off and enabled:
+        if enabled:
+            # Entering art mode is KEY_POWER on a fully-on panel, so the guard
+            # is positive on purpose — same reasoning as the power-off
+            # fallback (W#9). `art_mode_status` is UNAVAILABLE for OFF /
+            # STANDBY / UNKNOWN, so the old negative test ("tv_state is not
+            # OFF") let the ambiguous off-or-art STANDBY through, and on a
+            # dark panel KEY_POWER turns the TV fully ON. Only a WS-confirmed
+            # fully-on panel (art_mode_status OFF) may be toggled into art.
+            if self.art_mode_status == ArtModeStatus.OFF:
+                return True
+            if not current_in_art_mode:
+                _LOGGER.warning(
+                    "Skipping art mode enable for %s: the panel is not "
+                    "confirmed fully on (art mode status %s), and KEY_POWER "
+                    "would turn a dark TV on",
+                    self._host,
+                    self.art_mode_status.value,
+                )
             return False
-        if enabled and current_in_art_mode:
-            return False
-        if not enabled and not current_in_art_mode and not tv_is_off:
+        if not current_in_art_mode and not tv_is_off:
             return False
         return True
 

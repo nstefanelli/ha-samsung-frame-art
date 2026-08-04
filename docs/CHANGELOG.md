@@ -81,6 +81,16 @@ converged on five headline root causes, all fixed in this release:
   preserved, only the underlying unique_ids move. Existing token files stay
   host-keyed (rekeying would force TV re-pairing); new entries derive theirs
   from the device id.
+- **Every KEY_POWER path is now guarded positively.** Both the power-off
+  fallback and the art-mode *enable* path require a WS-confirmed fully-on
+  panel (`art_mode_status == OFF`) before sending KEY_POWER. The old
+  negative guards (`art_mode_status != ON` / `tv_state != OFF`) let the
+  ambiguous off-or-art `STANDBY` through, and on a dark panel KEY_POWER
+  turns the TV fully on — the 3am wake. Refusals are logged and are a
+  no-op, not an error.
+- **Removed `WebSocketManager.reconnect_if_stale()`** — a wake-capable
+  public API with no production callers and no gate. Use `connect()` /
+  `reconnect()` explicitly.
 - **Moved from `/states` to `/status`** for all SmartThings reads, restoring
   per-attribute timestamps and unblocking the freshness gate.
 - **OAuth session is now shared**, not built per-request, removing the race
@@ -98,7 +108,7 @@ converged on five headline root causes, all fixed in this release:
 
 ### Tests
 
-- Suite grew from 88 to **365** tests across the redesign (state machine,
+- Suite grew from 88 to **367** tests across the redesign (state machine,
   connection layer, SmartThings auth, power-truth integration, migration,
   entities). Two invocations are both green — see `CLAUDE.md` for the
   pinned-vs-legacy distinction and the mandatory post-deploy migration-log

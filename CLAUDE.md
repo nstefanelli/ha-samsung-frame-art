@@ -96,7 +96,7 @@ These rules govern connection lifecycle, independent of power evidence:
 
 ## Testing
 
-Pinned invocation, from the repo root (365 tests as of v3.3.0):
+Pinned invocation, from the repo root (367 tests as of v3.3.0):
 
 ```bash
 uv run --no-project --python 3.13 \
