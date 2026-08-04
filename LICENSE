@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-This license covers the integration code under `custom_components/samsung_frame_art_v2/`
-EXCLUDING the `samsungtvws/` subdirectory, which is vendored from a
-third party and separately licensed — see
-`custom_components/samsung_frame_art_v2/samsungtvws/LICENSE` and
-`custom_components/samsung_frame_art_v2/samsungtvws/NOTICE`.

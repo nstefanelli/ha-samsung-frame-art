@@ -261,8 +261,13 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         self._last_command_time: float = 0
         self._command_lock = asyncio.Lock()
 
-        # MAC auto-discovery (for WoL when config entry has no MAC)
-        self._last_mac_discovery_attempt: float = 0
+        # MAC auto-discovery (for WoL when config entry has no MAC).
+        # `None` (not 0) means "never attempted": `time.monotonic()`'s
+        # reference point is undefined and can legitimately be small (e.g. a
+        # freshly booted CI runner or container), so `0` would collide with
+        # a real elapsed-time value and wrongly rate-limit the very first
+        # attempt for the rest of MAC_DISCOVERY_RETRY_INTERVAL.
+        self._last_mac_discovery_attempt: float | None = None
 
         # Thumbnail cache
         self._thumbnail_cache: dict[str, tuple[bytes, float]] = {}
@@ -1291,7 +1296,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if self._mac:
             return
         now = time.monotonic()
-        if now - self._last_mac_discovery_attempt < MAC_DISCOVERY_RETRY_INTERVAL:
+        if (
+            self._last_mac_discovery_attempt is not None
+            and now - self._last_mac_discovery_attempt < MAC_DISCOVERY_RETRY_INTERVAL
+        ):
             return
         self._last_mac_discovery_attempt = now
 
