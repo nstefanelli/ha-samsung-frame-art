@@ -1,0 +1,355 @@
+{
+  "device_automation": {
+    "trigger_type": {
+      "art_mode_on": "Art Mode turned on",
+      "art_mode_off": "Art Mode turned off",
+      "artwork_changed": "Artwork changed",
+      "tv_turned_on": "TV turned on",
+      "tv_turned_off": "TV turned off"
+    }
+  },
+  "config": {
+    "step": {
+      "select_device": {
+        "title": "Select TV",
+        "description": "Select your Samsung Frame TV from SmartThings.",
+        "data": {
+          "device": "TV Device"
+        }
+      },
+      "tv_network": {
+        "title": "TV Network Details",
+        "description": "Enter the local network details for {device_name}. The TV must be reachable from Home Assistant. Home Assistant reads the MAC address, model and port from the TV itself, so you can leave those blank.",
+        "data": {
+          "host": "IP Address",
+          "name": "Name",
+          "mac": "MAC Address (leave blank to read it from the TV)",
+          "port": "Port (leave blank to read it from the TV)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Samsung Frame TV",
+        "description": "Update network settings for your Samsung Frame TV. The SmartThings device, its entities and their history are preserved — the address is just a setting now. The TV is only contacted if you change the IP address.",
+        "data": {
+          "host": "IP Address",
+          "name": "Name",
+          "mac": "MAC Address (leave blank to read it from the TV)",
+          "port": "Port (leave blank to read it from the TV)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to TV. Make sure the TV is on and IP Remote is enabled.",
+      "wrong_device": "That address belongs to a different TV. Its MAC address does not match the SmartThings device you selected — check the IP address."
+    },
+    "abort": {
+      "already_configured": "This TV is already configured.",
+      "smartthings_not_configured": "SmartThings integration is not configured. Please set up the SmartThings integration first.",
+      "smartthings_not_loaded": "SmartThings integration is not fully loaded. Please wait and try again.",
+      "no_tv_devices": "No Samsung TVs found in your SmartThings account.",
+      "all_devices_configured": "All Samsung TVs in your SmartThings account are already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Samsung Frame TV Options",
+        "description": "{smartthings_note}\n\nUpdate how often the integration polls, and the list of input sources it offers.",
+        "data": {
+          "update_interval": "Update interval (seconds)",
+          "source_list_text": "Source List (Name=KEY per line)"
+        }
+      }
+    }
+  },
+  "issues": {
+    "smartthings_auth_failed": {
+      "title": "SmartThings authentication failed",
+      "description": "The SmartThings OAuth token for the Samsung Frame TV integration could not be refreshed, so cloud features (power on/off, volume, input source, device health) are degraded. Local art-mode features keep working.\n\nTo fix: reauthenticate the built-in SmartThings integration under Settings > Devices & Services > SmartThings. This issue clears automatically once SmartThings calls succeed again."
+    },
+    "websocket_unauthorized": {
+      "title": "Samsung Frame TV: re-authorize Home Assistant on the TV",
+      "description": "The TV at {host} keeps refusing the Home Assistant connection (it answers `ms.channel.timeOut`), which means the stored pairing token is no longer accepted. Art-mode features — artwork, matte, brightness, slideshow — stay frozen until it is re-paired. Power, volume and input source go through SmartThings and are unaffected.\n\nTo fix, with the TV on, do any one of these:\n\n1. Wait for Home Assistant's next connection attempt and accept the \"Allow HomeAssistant\" prompt on the TV.\n2. On the TV, go to Settings > General > External Device Manager > Device Connection Manager > Device List and re-allow HomeAssistant.\n3. Delete the token file `{token_file}` and restart Home Assistant to force a fresh pairing, then accept the prompt on the TV.\n\nThis issue clears automatically as soon as the TV accepts a connection again."
+    },
+    "samsung_frame_no_power_evidence": {
+      "title": "Samsung Frame TV: no power evidence",
+      "description": "Home Assistant has not been able to establish whether the Samsung Frame TV panel is on, showing artwork, or dark, for several consecutive updates. SmartThings is not answering for this device and no local session is open, so the integration is deliberately not probing the TV (a probe can wake it).\n\nTo fix: check that the TV has power and network, that it still appears in the SmartThings app, and that the built-in SmartThings integration is loaded. This issue clears automatically as soon as any power evidence is available again."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "art_mode_active": {
+        "name": "Art mode active"
+      },
+      "motion_detection_enabled": {
+        "name": "Motion detection"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Refresh"
+      },
+      "power_on": {
+        "name": "Power on"
+      },
+      "power_off": {
+        "name": "Power off"
+      },
+      "enter_art_mode": {
+        "name": "Art mode on"
+      },
+      "exit_art_mode": {
+        "name": "Art mode off"
+      },
+      "next_artwork": {
+        "name": "Next artwork"
+      },
+      "previous_artwork": {
+        "name": "Previous artwork"
+      },
+      "random_artwork": {
+        "name": "Random artwork"
+      }
+    },
+    "number": {
+      "art_brightness": {
+        "name": "Art mode brightness"
+      }
+    },
+    "select": {
+      "source": {
+        "name": "Source"
+      },
+      "artwork": {
+        "name": "Artwork"
+      },
+      "matte_type": {
+        "name": "Matte type"
+      },
+      "matte_color": {
+        "name": "Matte color"
+      },
+      "photo_filter": {
+        "name": "Photo filter"
+      },
+      "motion_sensitivity": {
+        "name": "Motion sensitivity",
+        "state": {
+          "off": "Off",
+          "low": "Low",
+          "medium": "Medium",
+          "high": "High"
+        }
+      }
+    },
+    "sensor": {
+      "state": {
+        "name": "TV state",
+        "state": {
+          "on": "On",
+          "off": "Off",
+          "art_mode": "Art mode",
+          "standby": "Off or art mode",
+          "unknown": "Unknown"
+        }
+      },
+      "art_mode_status": {
+        "name": "Art mode status",
+        "state": {
+          "on": "On",
+          "off": "Off",
+          "unknown": "Not known"
+        }
+      },
+      "current_artwork": {
+        "name": "Current artwork"
+      },
+      "artwork_count": {
+        "name": "Artwork count"
+      },
+      "current_source": {
+        "name": "Current source"
+      },
+      "ambient_light_sensor": {
+        "name": "Brightness sensor",
+        "state": {
+          "off": "Off",
+          "on": "On"
+        }
+      },
+      "connection_status": {
+        "name": "Connection status",
+        "state": {
+          "connected": "Connected",
+          "disconnected": "Disconnected",
+          "tv_off": "TV off"
+        }
+      },
+      "last_update": {
+        "name": "Last update"
+      },
+      "error_count": {
+        "name": "Error count"
+      },
+      "update_interval": {
+        "name": "Update interval"
+      }
+    },
+    "switch": {
+      "art_mode": {
+        "name": "Art mode"
+      },
+      "slideshow": {
+        "name": "Slideshow"
+      }
+    }
+  },
+  "services": {
+    "upload_image": {
+      "name": "Upload image",
+      "description": "Upload an image to the TV's art gallery. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "file_path": {
+          "name": "File path",
+          "description": "Path to the image file to upload. Must be inside an allowlisted directory."
+        },
+        "file_type": {
+          "name": "File type",
+          "description": "Image file type."
+        },
+        "matte_type": {
+          "name": "Matte type",
+          "description": "Type of matte/frame."
+        },
+        "matte_color": {
+          "name": "Matte color",
+          "description": "Color of the matte/frame."
+        }
+      }
+    },
+    "select_artwork": {
+      "name": "Select artwork",
+      "description": "Show an artwork on the TV. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "content_id": {
+          "name": "Content ID",
+          "description": "The ID of the artwork."
+        }
+      }
+    },
+    "delete_artwork": {
+      "name": "Delete artwork",
+      "description": "Delete an artwork from the TV. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "content_id": {
+          "name": "Content ID",
+          "description": "The ID of the artwork."
+        }
+      }
+    },
+    "set_matte": {
+      "name": "Set matte",
+      "description": "Set the matte/frame style of an artwork. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "content_id": {
+          "name": "Content ID",
+          "description": "The ID of the artwork."
+        },
+        "matte_type": {
+          "name": "Matte type",
+          "description": "Type of matte/frame."
+        },
+        "matte_color": {
+          "name": "Matte color",
+          "description": "Color of the matte/frame."
+        }
+      }
+    },
+    "set_slideshow": {
+      "name": "Set slideshow",
+      "description": "Configure and start the art-mode slideshow. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "slideshow_duration": {
+          "name": "Duration",
+          "description": "Minutes between artwork changes (0 stops the slideshow)."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "Whether to shuffle the artwork order."
+        },
+        "category": {
+          "name": "Category",
+          "description": "Art category to draw from."
+        }
+      }
+    },
+    "select_source": {
+      "name": "Select source",
+      "description": "Select Art Mode or an input source. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "source": {
+          "name": "Source",
+          "description": "The source to select."
+        }
+      }
+    },
+    "launch_app": {
+      "name": "Launch app",
+      "description": "Launch a streaming app on the TV. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "app": {
+          "name": "App",
+          "description": "The app to launch."
+        }
+      }
+    },
+    "send_key": {
+      "name": "Send key",
+      "description": "Send a remote key to the TV. KEY_POWER is also fed into the power state machine: on a Frame it enters Art Mode from ON, and only powers the panel down from Art Mode. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "key": {
+          "name": "Key",
+          "description": "The key to send, e.g. KEY_MUTE or VOLUP."
+        }
+      }
+    },
+    "random_artwork": {
+      "name": "Random artwork",
+      "description": "Show a random artwork from the gallery. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release."
+    },
+    "set_favorite": {
+      "name": "Set favorite",
+      "description": "Mark an artwork as a favorite. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "content_id": {
+          "name": "Content ID",
+          "description": "The ID of the artwork."
+        },
+        "is_favorite": {
+          "name": "Is favorite",
+          "description": "Whether to mark it as a favorite."
+        }
+      }
+    },
+    "set_brightness": {
+      "name": "Set brightness",
+      "description": "Set the art-mode brightness. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "brightness": {
+          "name": "Brightness",
+          "description": "Brightness level (0-100)."
+        }
+      }
+    },
+    "set_motion_sensitivity": {
+      "name": "Set motion sensitivity",
+      "description": "Set the motion sensor sensitivity. Target the TV with the entity or device selector. The legacy entry_id field still works for one more release.",
+      "fields": {
+        "sensitivity": {
+          "name": "Sensitivity",
+          "description": "Motion sensitivity level."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,319 @@
+# Every service accepts a target so a specific TV can be addressed. The
+# legacy `entry_id` data field is still accepted for one release; with more
+# than one TV configured, a call with no target at all is now an error
+# instead of silently hitting whichever TV was set up first.
+upload_image:
+  name: Upload Image
+  description: Upload an image to the TV's art gallery.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    file_path:
+      name: File Path
+      description: Path to the image file to upload.
+      required: true
+      selector:
+        text:
+    file_type:
+      name: File Type
+      description: Image file type.
+      default: JPEG
+      selector:
+        select:
+          options:
+            - JPEG
+            - PNG
+    matte_type:
+      name: Matte Type
+      description: Type of matte/frame to apply.
+      selector:
+        select:
+          options:
+            - none
+            - modernthin
+            - modern
+            - modernwide
+            - flexible
+            - shadowbox
+            - panoramic
+            - triptych
+            - mix
+            - squares
+    matte_color:
+      name: Matte Color
+      description: Color of the matte/frame.
+      selector:
+        select:
+          options:
+            - black
+            - neutral
+            - antique
+            - warm
+            - polar
+            - sand
+            - seafoam
+            - sage
+            - burgundy
+            - navy
+            - apricot
+            - byzantine
+            - lavender
+            - redorange
+            - skyblue
+            - turquoise
+
+select_artwork:
+  name: Select Artwork
+  description: Select an artwork to display.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    content_id:
+      name: Content ID
+      description: The ID of the artwork to display.
+      required: true
+      selector:
+        text:
+
+delete_artwork:
+  name: Delete Artwork
+  description: Delete an artwork from the TV.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    content_id:
+      name: Content ID
+      description: The ID of the artwork to delete.
+      required: true
+      selector:
+        text:
+
+set_matte:
+  name: Set Matte
+  description: Set the matte/frame style for an artwork.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    content_id:
+      name: Content ID
+      description: The ID of the artwork.
+      required: true
+      selector:
+        text:
+    matte_type:
+      name: Matte Type
+      description: Type of matte/frame.
+      required: true
+      selector:
+        select:
+          options:
+            - none
+            - modernthin
+            - modern
+            - modernwide
+            - flexible
+            - shadowbox
+            - panoramic
+            - triptych
+            - mix
+            - squares
+    matte_color:
+      name: Matte Color
+      description: Color of the matte/frame.
+      default: neutral
+      selector:
+        select:
+          options:
+            - black
+            - neutral
+            - antique
+            - warm
+            - polar
+            - sand
+            - seafoam
+            - sage
+            - burgundy
+            - navy
+            - apricot
+            - byzantine
+            - lavender
+            - redorange
+            - skyblue
+            - turquoise
+
+set_slideshow:
+  name: Set Slideshow
+  description: Configure slideshow settings.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    slideshow_duration:
+      name: Duration
+      description: Duration in minutes between artwork changes (0 to stop).
+      default: 15
+      selector:
+        number:
+          min: 0
+          max: 60
+    shuffle:
+      name: Shuffle
+      description: Whether to shuffle the artwork order.
+      default: true
+      selector:
+        boolean:
+    category:
+      name: Category
+      description: Art category (2=My Pictures, 4=Favorites, 8=Store).
+      default: "2"
+      selector:
+        select:
+          options:
+            - label: My Pictures
+              value: "2"
+            - label: Favorites
+              value: "4"
+            - label: Store
+              value: "8"
+
+select_source:
+  name: Select Source
+  description: Select Art Mode or HDMI input as source.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    source:
+      name: Source
+      description: The source to select.
+      required: true
+      selector:
+        select:
+          custom_value: true
+          options:
+            - Art Mode
+            - TV
+            - HDMI 1
+            - HDMI 2
+            - HDMI 3
+            - HDMI 4
+
+launch_app:
+  name: Launch App
+  description: Launch a streaming app.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    app:
+      name: App
+      description: The app to launch.
+      required: true
+      selector:
+        select:
+          options:
+            - Netflix
+            - YouTube
+            - Amazon Prime Video
+            - Disney+
+            - Apple TV
+            - Spotify
+            - Plex
+            - Hulu
+            - HBO Max
+            - Paramount+
+
+send_key:
+  name: Send Key
+  description: >-
+    Send a remote key command to the TV. KEY_POWER is fed into the power
+    state machine as well, because on a Frame it enters Art Mode from ON and
+    only powers the panel down from Art Mode.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    key:
+      name: Key
+      description: The key to send (e.g., KEY_POWER, KEY_MUTE, VOLUP).
+      required: true
+      selector:
+        text:
+
+random_artwork:
+  name: Random Artwork
+  description: Select a random artwork from the gallery.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+
+set_favorite:
+  name: Set Favorite
+  description: Set an artwork as favorite or not.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    content_id:
+      name: Content ID
+      description: The ID of the artwork.
+      required: true
+      selector:
+        text:
+    is_favorite:
+      name: Is Favorite
+      description: Whether to mark as favorite.
+      required: true
+      selector:
+        boolean:
+
+set_brightness:
+  name: Set Brightness
+  description: Set art mode brightness.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    brightness:
+      name: Brightness
+      description: Brightness level (0-100).
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 100
+
+set_motion_sensitivity:
+  name: Set Motion Sensitivity
+  description: Set motion sensor sensitivity.
+  target:
+    entity:
+      integration: samsung_frame_art_v2
+      domain: media_player
+  fields:
+    sensitivity:
+      name: Sensitivity
+      description: Motion sensitivity level.
+      required: true
+      selector:
+        select:
+          options:
+            - "off"
+            - low
+            - medium
+            - high

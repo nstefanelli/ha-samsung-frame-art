@@ -1,0 +1,22 @@
+This directory is vendored, and locally MODIFIED, from:
+
+    samsung-tv-ws-api
+    https://github.com/xchwarze/samsung-tv-ws-api
+
+by way of a further fork:
+
+    https://github.com/NickWaterton/samsung-tv-ws-api
+
+Both are licensed under the GNU Lesser General Public License, version 3.0
+(LGPL-3.0). The full license text is in `LICENSE` alongside this file.
+
+Upstream copyright holders (as carried in individual file headers):
+
+    Copyright (C) 2019 DSR! <xchwarze@gmail.com>
+    Copyright (C) 2021 Matthew Garrett
+    Copyright (C) 2024-2025 Nick Waterton
+
+Per LGPL-3.0's modified-library disclosure requirement: this code has been
+MODIFIED from the upstream sources linked above. The local changes made
+while vendoring it into this integration are documented in this repository's
+`docs/CHANGELOG.md` (search for `samsungtvws`).

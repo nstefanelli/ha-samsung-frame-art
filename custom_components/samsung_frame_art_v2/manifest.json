@@ -1,0 +1,23 @@
+{
+  "domain": "samsung_frame_art_v2",
+  "name": "Samsung Frame TV Art Mode v2",
+  "codeowners": [
+    "@nstefanelli"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "smartthings"
+  ],
+  "documentation": "https://github.com/nstefanelli/ha-samsung-frame-art",
+  "integration_type": "device",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/nstefanelli/ha-samsung-frame-art/issues",
+  "loggers": [
+    "custom_components.samsung_frame_art_v2"
+  ],
+  "requirements": [
+    "websockets>=13.0",
+    "wakeonlan==3.1.0"
+  ],
+  "version": "3.3.0"
+}

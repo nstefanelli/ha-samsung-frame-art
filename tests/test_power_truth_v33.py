@@ -1,0 +1,1029 @@
+"""v3.3 power-truth regression suite (task 4).
+
+Implements the "missing regression tests" list from
+`docs/plans/data/2026-08-04-samsung-frame-e2e/05-test-suite.md` plus the
+supporting coverage for the D1 evidence classifier, the cold-start baseline
+(C#4), the refusal-loop repair (C#5), the known-OFF grace period (S#4) and
+"policy is never an availability failure" (D3).
+
+Every test in here is written against the *contract*, not the implementation:
+the coordinator may only claim a panel is dark when something told it so.
+"""
+from __future__ import annotations
+
+import contextlib
+import time
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from homeassistant.helpers.update_coordinator import UpdateFailed
+
+from samsung_frame_art_v2.const import (
+    ArtModeStatus,
+    TRIGGER_TV_TURNED_OFF,
+    TVState,
+)
+from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
+from samsung_frame_art_v2.core.state_machine import (
+    StateEvent,
+    TVPowerState,
+)
+
+from .conftest import build_entry as _build_entry, build_hass as _build_hass
+
+
+def _build_coordinator() -> SamsungFrameCoordinator:
+    coordinator = SamsungFrameCoordinator(
+        _build_hass(),
+        _build_entry(),
+        st_data=object(),
+        st_entry_id="st-entry-1",
+    )
+    coordinator._st_client = MagicMock()
+    coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+    coordinator._st_client.last_success_time = None
+    coordinator._async_discover_mac = AsyncMock()
+    coordinator._art_api = None
+    return coordinator
+
+
+def _ws(*, connected: bool = False, connect_result: bool = True) -> MagicMock:
+    manager = MagicMock()
+    manager.is_connected = connected
+    manager.disconnect = AsyncMock()
+
+    async def _connect() -> bool:
+        manager.is_connected = connect_result
+        return connect_result
+
+    manager.connect = AsyncMock(side_effect=_connect)
+    return manager
+
+
+def _ts(*, seconds_ago: float = 0) -> str:
+    return (
+        datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+    ).isoformat()
+
+
+def _status(**overrides) -> dict:
+    """A realistic /status projection (Task 2 shape)."""
+    status = {
+        "switch": "off",
+        "tvChannelName": "",
+        "_switch_timestamp": _ts(),
+    }
+    status.update(overrides)
+    return status
+
+
+# =========================================================================
+# D1 evidence classification
+# =========================================================================
+
+
+class TestD1Classifier:
+    """`switch=off` is not an off switch; it is three different states."""
+
+    @pytest.mark.asyncio
+    async def test_switch_on_is_st_switch_on(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on")
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.ON
+        assert evidence.event == StateEvent.ST_SWITCH_ON
+
+    @pytest.mark.asyncio
+    async def test_fresh_art_channel_is_st_art_mode(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.ART_MODE
+        assert evidence.event == StateEvent.ST_ART_MODE
+
+    @pytest.mark.asyncio
+    async def test_stale_art_channel_is_ambiguous_not_art(self) -> None:
+        """The bedroom TV's tvChannel has been stale since 2025-12-29."""
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=86_400),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.STANDBY
+        assert evidence.event == StateEvent.ST_SWITCH_OFF_AMBIGUOUS
+
+    @pytest.mark.asyncio
+    async def test_low_power_draw_is_confirmed_dark(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                power_consumption=0.4,
+                _power_consumption_timestamp=_ts(seconds_ago=30),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.OFF
+        assert evidence.event == StateEvent.ST_SWITCH_OFF
+
+    @pytest.mark.asyncio
+    async def test_art_level_power_draw_is_not_dark(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                power_consumption=14.0,
+                _power_consumption_timestamp=_ts(seconds_ago=30),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.STANDBY
+        assert evidence.event == StateEvent.ST_SWITCH_OFF_AMBIGUOUS
+
+    @pytest.mark.asyncio
+    async def test_switch_off_without_discriminator_is_ambiguous(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.STANDBY
+        assert evidence.event == StateEvent.ST_SWITCH_OFF_AMBIGUOUS
+
+    @pytest.mark.asyncio
+    async def test_ancient_power_report_cannot_confirm_dark(self) -> None:
+        """powerConsumptionReport updates every ~15min; hours-old is not proof."""
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                power_consumption=0.4,
+                _power_consumption_timestamp=_ts(seconds_ago=7200),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.STANDBY
+
+    @pytest.mark.asyncio
+    async def test_power_report_older_than_art_channel_cannot_confirm_dark(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=400),
+                power_consumption=0.4,
+                _power_consumption_timestamp=_ts(seconds_ago=600),
+            )
+        )
+
+        evidence = await coordinator._async_update_smartthings_data()
+
+        assert evidence.state == TVState.STANDBY
+
+
+# =========================================================================
+# Missing tests 1-3: art mode survives an ambiguous off
+# =========================================================================
+
+
+class TestArtModeResistsAmbiguousOff:
+    """T#1/T#2/T#3 — the probe-confirmed live bug."""
+
+    @pytest.mark.asyncio
+    async def test_confirmed_art_mode_resists_stale_switch_off_without_art_hint(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._artwork_list = [{"content_id": "a"}]
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+        coordinator._ws_manager = _ws(connected=True)
+
+        data = await coordinator._async_update_data()
+
+        assert coordinator._state_machine.state == TVPowerState.ART_MODE
+        assert coordinator.tv_state == TVState.ART_MODE
+        assert data["tv_state"] == TVState.ART_MODE
+        coordinator._ws_manager.disconnect.assert_not_awaited()
+        assert coordinator.artwork_list == [{"content_id": "a"}]
+
+    @pytest.mark.asyncio
+    async def test_art_mode_switch_off_requires_art_hint_or_ws_corroboration(
+        self,
+    ) -> None:
+        """Only a real discriminator (<2W) may take ART_MODE to OFF."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._artwork_list = [{"content_id": "a"}]
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                power_consumption=0.3,
+                _power_consumption_timestamp=_ts(seconds_ago=20),
+            )
+        )
+        coordinator._ws_manager = _ws(connected=True)
+
+        data = await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.OFF
+        assert data["panel_state"] == "dark"
+        coordinator._ws_manager.disconnect.assert_awaited_once_with(notify=False)
+        assert coordinator.artwork_list == []
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_off_never_clears_art_caches(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._artwork_list = [{"content_id": "a"}]
+        coordinator._current_artwork = {"content_id": "a"}
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        data = await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.STANDBY
+        assert data["panel_state"] == "unknown"
+        assert coordinator.artwork_list == [{"content_id": "a"}]
+
+    @pytest.mark.asyncio
+    async def test_dashboard_toggle_from_misclassified_off_does_not_force_full_wake(
+        self,
+    ) -> None:
+        """T#3 — the UI chain that turned a lit art panel into a full wake."""
+        from homeassistant.components.media_player import MediaPlayerState
+
+        from samsung_frame_art_v2.media_player import FrameTVMediaPlayer
+
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+        coordinator._ws_manager = _ws(connected=True)
+
+        await coordinator._async_update_data()
+
+        coordinator.async_power_on = AsyncMock()
+        coordinator.async_power_off = AsyncMock()
+        player = FrameTVMediaPlayer(coordinator, _build_entry())
+
+        assert player.state is not MediaPlayerState.OFF
+
+        # Task 5 gave the entity a real `async_toggle` override (P#5), so the
+        # dashboard chain is now exercised end to end instead of being
+        # simulated with HA's default rule here.
+        await player.async_toggle()
+
+        coordinator.async_power_on.assert_not_awaited()
+        coordinator.async_power_off.assert_awaited_once()
+
+
+# =========================================================================
+# Missing tests 4-5: health None is "unknown", not "offline"
+# =========================================================================
+
+
+class TestHealthNoneIsNotOffline:
+    """T#4/T#5 — the 90-minute refusal-loop incident."""
+
+    @pytest.mark.asyncio
+    async def test_steady_on_survives_transient_unknown_health(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on", _switch_timestamp=_ts(seconds_ago=5))
+        )
+        coordinator._ws_manager = _ws(connected=True)
+
+        for _ in range(5):
+            data = await coordinator._async_update_data()
+            assert data["tv_state"] == TVState.ON
+
+        coordinator._ws_manager.disconnect.assert_not_awaited()
+        assert coordinator.tv_state == TVState.ON
+
+    @pytest.mark.asyncio
+    async def test_unknown_health_from_on_recovers_without_permanent_unavailable(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.async_is_online = AsyncMock(
+            side_effect=[None, None, None, True, True]
+        )
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on", _switch_timestamp=_ts(seconds_ago=600))
+        )
+        coordinator._ws_manager = _ws(connected=True)
+        fired: list[str] = []
+        coordinator._fire_trigger_event = fired.append
+
+        for _ in range(3):
+            data = await coordinator._async_update_data()
+            assert data is not None
+
+        assert TRIGGER_TV_TURNED_OFF not in fired
+        assert coordinator.tv_state == TVState.ON
+        coordinator._ws_manager.disconnect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_confirmed_offline_still_tears_down(self) -> None:
+        """Wake-safety: OFFLINE is decisive and must still close sessions."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.async_is_online = AsyncMock(return_value=False)
+        coordinator._st_client.get_device_status = AsyncMock()
+        coordinator._ws_manager = _ws(connected=True)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        coordinator._ws_manager.disconnect.assert_awaited_once_with(notify=False)
+        coordinator._st_client.get_device_status.assert_not_awaited()
+
+
+# =========================================================================
+# Missing tests 6-8: POWERING_ON timeout, through the coordinator
+# =========================================================================
+
+
+class TestPoweringOnTimeout:
+    """T#6/T#7/T#8."""
+
+    @staticmethod
+    def _expire(coordinator: SamsungFrameCoordinator) -> None:
+        machine = coordinator._state_machine
+        machine._transition_start = time.monotonic() - (
+            machine.POWER_TRANSITION_TIMEOUT + 1
+        )
+
+    @pytest.mark.asyncio
+    async def test_powering_on_timeout_resolves_to_unknown_via_coordinator(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        self._expire(coordinator)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False)
+
+        with contextlib.suppress(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert coordinator._state_machine.state == TVPowerState.UNKNOWN
+        coordinator._ws_manager.connect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_powering_on_timeout_then_clean_st_evidence_recovers(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        self._expire(coordinator)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False)
+
+        with contextlib.suppress(UpdateFailed):
+            await coordinator._async_update_data()
+
+        coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on")
+        )
+
+        data = await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.ON
+        assert data["tv_state"] == TVState.ON
+
+    @pytest.mark.asyncio
+    async def test_powering_on_timeout_with_flaky_health_does_not_wedge_forever(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        self._expire(coordinator)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on", _switch_timestamp=_ts(seconds_ago=900))
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        for _ in range(4):
+            with contextlib.suppress(UpdateFailed):
+                await coordinator._async_update_data()
+
+        assert coordinator._state_machine.state == TVPowerState.UNKNOWN
+        # The recovery must not generate its own load: the forced health
+        # re-read is rate limited while UNKNOWN (C#5).
+        forced = [
+            call
+            for call in coordinator._st_client.async_is_online.await_args_list
+            if call.kwargs.get("force")
+        ]
+        assert len(forced) <= 2
+
+        coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+        data = await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.ON
+        assert data["power_source_of_truth"] == "smartthings"
+
+
+# =========================================================================
+# Cold start (C#4)
+# =========================================================================
+
+
+class TestArtEvidenceAuthorizesASession:
+    """P#3 — art mode was structurally unreachable (circular authorization)."""
+
+    @pytest.mark.asyncio
+    async def test_fresh_art_evidence_authorizes_a_new_connection(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=10),
+            )
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=True)
+
+        data = await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.ART_MODE
+        assert data["panel_state"] == "art"
+        coordinator._ws_manager.connect.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_stale_art_evidence_authorizes_nothing(self) -> None:
+        """Wake safety: the connect is authorized by FRESH art only."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=86_400),
+            )
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.STANDBY
+        coordinator._ws_manager.connect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_poll_during_powering_on_still_confirms(self) -> None:
+        """`tv_state` is the PREVIOUS stable state during a transition.
+
+        A power-on issued from OFF used to take the confirmed-dark branch on
+        every ambiguous poll — which is EVERY poll on a TV with no
+        powerConsumptionReport and a stale art channel — so the REST
+        confirmation never ran and the authorized connect was skipped.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        coordinator._artwork_list = [{"content_id": "a"}]
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=True)
+        coordinator._async_confirm_powering_on = AsyncMock(return_value=False)
+
+        await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.OFF  # reported: last confirmed
+        assert coordinator._state_machine.state == TVPowerState.POWERING_ON
+        coordinator._async_confirm_powering_on.assert_awaited_once()
+        coordinator._ws_manager.connect.assert_awaited_once()
+        coordinator._ws_manager.disconnect.assert_not_awaited()
+        assert coordinator.artwork_list == [{"content_id": "a"}]
+
+    @pytest.mark.asyncio
+    async def test_transitional_poll_bypasses_the_status_rate_limiter(
+        self,
+    ) -> None:
+        """5s transitional polling is pointless if the read sleeps 5s (I1)."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status()
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=True)
+        coordinator._async_confirm_powering_on = AsyncMock(return_value=False)
+
+        await coordinator._async_update_data()
+
+        assert (
+            coordinator._st_client.get_device_status.await_args.kwargs["force"]
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_steady_state_poll_respects_the_rate_limiter(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on")
+        )
+        coordinator._ws_manager = _ws(connected=True)
+
+        await coordinator._async_update_data()
+
+        assert (
+            coordinator._st_client.get_device_status.await_args.kwargs["force"]
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_rest_power_state_confirms_a_pending_power_on(self) -> None:
+        """C#8/C#14: CONFIRMED_ON now has a producer, before the WS block."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        with patch(
+            "samsung_frame_art_v2.coordinator.SamsungTVAsyncRest"
+        ) as rest_cls:
+            rest_cls.return_value.rest_device_info = AsyncMock(
+                return_value={"device": {"PowerState": "on"}}
+            )
+            await coordinator._async_update_data()
+
+        assert coordinator._state_machine.state == TVPowerState.ON
+        assert coordinator.power_source_of_truth == "websocket"
+
+
+class TestColdStartBaseline:
+    """A TV that has been on for hours must be recognisable after a restart."""
+
+    @pytest.mark.asyncio
+    async def test_long_running_on_is_accepted_from_unknown(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on", _switch_timestamp=_ts(seconds_ago=6000))
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.ON
+
+    @pytest.mark.asyncio
+    async def test_untimestamped_powered_claim_still_rejected_from_unknown(
+        self,
+    ) -> None:
+        """S#1 stays closed: no timestamp, no powered claim, no socket."""
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value={"switch": "on", "tvChannelName": ""}
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        with contextlib.suppress(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.UNKNOWN
+        coordinator._ws_manager.connect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_subsequent_edges_keep_strict_ordering(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._last_st_power_timestamp = time.time()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on", _switch_timestamp=_ts(seconds_ago=600))
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        with contextlib.suppress(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert coordinator.tv_state == TVState.OFF
+        coordinator._ws_manager.connect.assert_not_awaited()
+
+
+# =========================================================================
+# D3 — policy is not an availability failure
+# =========================================================================
+
+
+class TestPolicyIsNotUpdateFailed:
+    @pytest.mark.asyncio
+    async def test_powering_off_publishes_pending_command(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_OFF)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False)
+
+        data = await coordinator._async_update_data()
+
+        assert data["pending_command"] == "power_off"
+        assert data["tv_state"] == TVState.ON  # last confirmed, not a guess
+        coordinator._async_discover_mac.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_transitional_states_clamp_the_poll_interval(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_OFF)
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False)
+
+        await coordinator._async_update_data()
+
+        assert coordinator.update_interval.total_seconds() <= 5
+        assert (
+            coordinator.update_interval.total_seconds()
+            < coordinator._state_machine.POWER_TRANSITION_TIMEOUT
+        )
+
+    @pytest.mark.asyncio
+    async def test_known_off_survives_three_unreadable_polls(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._st_client.async_is_online = AsyncMock(return_value=None)
+        coordinator._st_client.get_device_status = AsyncMock(return_value=None)
+        coordinator._ws_manager = _ws(connected=False)
+
+        for _ in range(3):
+            data = await coordinator._async_update_data()
+            assert data["tv_state"] == TVState.OFF
+            assert data["local_data_stale"] is True
+            assert data["power_source_of_truth"] == "cached"
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+    @pytest.mark.asyncio
+    async def test_refusal_streak_raises_a_repairs_issue(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.async_is_online = AsyncMock(return_value=False)
+        coordinator._st_client.get_device_status = AsyncMock()
+        coordinator._ws_manager = _ws(connected=False)
+
+        with patch(
+            "samsung_frame_art_v2.coordinator.ir.async_create_issue"
+        ) as create_issue:
+            for _ in range(12):
+                with contextlib.suppress(UpdateFailed):
+                    await coordinator._async_update_data()
+
+        assert create_issue.call_count == 1
+        assert (
+            create_issue.call_args.kwargs["translation_key"]
+            == "samsung_frame_no_power_evidence"
+        )
+
+    @pytest.mark.asyncio
+    async def test_evidence_clears_the_refusal_issue(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._no_evidence_polls = 20
+        coordinator._no_evidence_issue_active = True
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on")
+        )
+        coordinator._ws_manager = _ws(connected=False)
+
+        with patch(
+            "samsung_frame_art_v2.coordinator.ir.async_delete_issue"
+        ) as delete_issue:
+            await coordinator._async_update_data()
+
+        assert delete_issue.called
+        assert coordinator._no_evidence_polls == 0
+
+
+# =========================================================================
+# Data contract consumed by the entity platforms (task 5)
+# =========================================================================
+
+
+class TestPublishedDataContract:
+    @pytest.mark.asyncio
+    async def test_every_success_path_carries_the_new_attributes(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._st_client.get_device_status = AsyncMock(
+            return_value=_status(switch="on")
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        data = await coordinator._async_update_data()
+
+        for key in (
+            "tv_state",
+            "art_mode_status",
+            "local_data_stale",
+            "pending_command",
+            "panel_state",
+            "power_source_of_truth",
+        ):
+            assert key in data
+
+    def test_art_mode_status_is_unavailable_without_evidence(self) -> None:
+        coordinator = _build_coordinator()
+        assert coordinator.art_mode_status == ArtModeStatus.UNAVAILABLE
+
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        assert coordinator._state_machine.state == TVPowerState.POWERING_ON
+        assert coordinator.art_mode_status == ArtModeStatus.UNAVAILABLE
+
+    def test_panel_state_never_claims_dark_from_standby(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        assert coordinator.panel_state == "unknown"
+        assert coordinator.tv_state == TVState.STANDBY
+
+
+# =========================================================================
+# Commands
+# =========================================================================
+
+
+class TestCommandPaths:
+    @pytest.mark.asyncio
+    async def test_power_on_requests_refresh_on_both_branches(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+        coordinator._st_client.power_on = AsyncMock(return_value=True)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_power_on()
+        coordinator.async_request_refresh.assert_awaited_once()
+
+        # WoL branch
+        coordinator._st_client.power_on = AsyncMock(return_value=False)
+        coordinator.async_request_refresh = AsyncMock()
+        await coordinator.async_power_on()
+        coordinator.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_power_off_requests_refresh_after_success(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.power_off = AsyncMock(return_value=True)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_power_off()
+
+        coordinator.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_power_off_never_sends_key_power_from_art_mode(self) -> None:
+        """W#9: KEY_POWER from art mode turns the panel ON."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._st_client.power_off = AsyncMock(return_value=False)
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+
+        from samsung_frame_art_v2.core.errors import CommandError
+
+        with pytest.raises(CommandError):
+            await coordinator.async_power_off()
+
+        coordinator._ws_manager.send_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_power_off_never_sends_key_power_from_standby(self) -> None:
+        """The ambiguous off-or-art state must not get a blind KEY_POWER.
+
+        `art_mode_status` is UNAVAILABLE for STANDBY, so the old "skip only
+        when art mode is ON" guard let KEY_POWER through — and if that panel
+        happens to be showing art, KEY_POWER turns the TV fully on. This is
+        reachable from the dashboard: the v3.3 toggle sends turn_off from
+        STANDBY.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._st_client.power_off = AsyncMock(return_value=False)
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+
+        from samsung_frame_art_v2.core.errors import CommandError
+
+        with pytest.raises(CommandError):
+            await coordinator.async_power_off()
+
+        coordinator._ws_manager.send_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_power_off_still_sends_key_power_from_a_confirmed_on_tv(
+        self,
+    ) -> None:
+        """The one state where KEY_POWER is right: WS-confirmed fully on."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.power_off = AsyncMock(return_value=False)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator._ws_manager = _ws(connected=True)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_power_off()
+
+        coordinator._ws_manager.send_key.assert_awaited_once_with("KEY_POWER")
+
+    @pytest.mark.asyncio
+    async def test_photo_filter_routes_through_art_api(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._art_api = MagicMock()
+        coordinator._art_api.set_photo_filter = AsyncMock(return_value=True)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_set_photo_filter("content-1", "ink")
+
+        coordinator._art_api.set_photo_filter.assert_awaited_once_with(
+            "content-1", "ink"
+        )
+
+    @pytest.mark.asyncio
+    async def test_motion_sensitivity_routes_through_art_api(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._art_api = MagicMock()
+        coordinator._art_api.set_motion_sensitivity = AsyncMock(return_value=True)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_set_motion_sensitivity("high")
+
+        coordinator._art_api.set_motion_sensitivity.assert_awaited_once_with("high")
+        assert coordinator.motion_sensitivity == "high"
+
+
+# =========================================================================
+# Lifecycle
+# =========================================================================
+
+
+class TestSmartThingsEntryResolution:
+    """S#2 — the stale `smartthings_entry_id` cascade (twice in production)."""
+
+    @staticmethod
+    def _st_entry(entry_id: str, devices: dict, *, loaded: bool = True):
+        from homeassistant.config_entries import ConfigEntryState
+
+        entry = MagicMock()
+        entry.entry_id = entry_id
+        entry.title = f"SmartThings {entry_id}"
+        entry.state = (
+            ConfigEntryState.LOADED if loaded else ConfigEntryState.NOT_LOADED
+        )
+        entry.runtime_data = MagicMock(devices=devices, client=MagicMock())
+        return entry
+
+    def test_fallback_prefers_the_account_that_owns_the_device(self) -> None:
+        from samsung_frame_art_v2 import _get_smartthings_data
+
+        other = self._st_entry("st-other", {"someone-elses-tv": object()})
+        ours = self._st_entry("st-current", {"device-1": object()})
+        hass = _build_hass()
+        hass.config_entries.async_get_entry.return_value = None
+        hass.config_entries.async_entries.return_value = [other, ours]
+
+        st_data, actual = _get_smartthings_data(hass, "st-stale", "device-1")
+
+        assert actual == "st-current"
+        assert st_data is ours.runtime_data
+
+    def test_unloaded_stored_entry_falls_back(self) -> None:
+        from samsung_frame_art_v2 import _get_smartthings_data
+
+        stale = self._st_entry("st-stale", {"device-1": object()}, loaded=False)
+        live = self._st_entry("st-current", {"device-1": object()})
+        hass = _build_hass()
+        hass.config_entries.async_get_entry.return_value = stale
+        hass.config_entries.async_entries.return_value = [live]
+
+        _, actual = _get_smartthings_data(hass, "st-stale", "device-1")
+
+        assert actual == "st-current"
+
+    @pytest.mark.asyncio
+    async def test_setup_heals_a_stale_entry_id(self) -> None:
+        from samsung_frame_art_v2 import async_setup_entry
+
+        entry = _build_entry()
+        hass = _build_hass()
+        hass.data = {}
+        hass.services.has_service = MagicMock(return_value=True)
+        hass.config_entries.async_forward_entry_setups = AsyncMock()
+        hass.config_entries.async_update_entry = MagicMock()
+
+        with patch(
+            "samsung_frame_art_v2._get_smartthings_data",
+            return_value=(MagicMock(devices={}), "st-current"),
+        ):
+            with patch(
+                "samsung_frame_art_v2.SamsungFrameCoordinator"
+            ) as coordinator_cls:
+                coordinator_cls.return_value.async_config_entry_first_refresh = (
+                    AsyncMock()
+                )
+                assert await async_setup_entry(hass, entry) is True
+
+        hass.config_entries.async_update_entry.assert_called_once()
+        written = hass.config_entries.async_update_entry.call_args.kwargs["data"]
+        assert written["smartthings_entry_id"] == "st-current"
+
+    @pytest.mark.asyncio
+    async def test_unload_without_stored_coordinator_does_not_raise(self) -> None:
+        from samsung_frame_art_v2 import async_unload_entry
+
+        entry = _build_entry()
+        hass = _build_hass()
+        hass.data = {}
+        hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+        hass.services.async_remove = MagicMock()
+
+        assert await async_unload_entry(hass, entry) is True
+
+
+class TestShutdown:
+    @pytest.mark.asyncio
+    async def test_shutdown_calls_super_first_and_bounds_disconnect(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = _ws(connected=True)
+        order: list[str] = []
+
+        async def _never_returns() -> None:
+            order.append("disconnect")
+            raise TimeoutError
+
+        coordinator._ws_manager.disconnect = AsyncMock(side_effect=_never_returns)
+
+        with patch(
+            "samsung_frame_art_v2.coordinator.DataUpdateCoordinator.async_shutdown",
+            new=AsyncMock(side_effect=lambda: order.append("super")),
+        ):
+            with patch(
+                "samsung_frame_art_v2.coordinator.ir.async_delete_issue"
+            ) as delete_issue:
+                await coordinator.async_shutdown()
+
+        assert order == ["super", "disconnect"]
+        assert delete_issue.call_count >= 1
