@@ -1,7 +1,5 @@
 # Samsung Frame Art Mode v2
 
-Version: 3.3.0
-
 A Home Assistant custom integration for Samsung Frame TVs that provides comprehensive control over Art Mode, artwork management, and TV functions. This v2 version uses the built-in SmartThings integration for OAuth handling, eliminating token expiration issues.
 
 ## What's New in v2
@@ -78,45 +76,57 @@ If not already done:
 
 ## Entities
 
-### Switch
-- **Art Mode**: Toggle Art Mode on/off
-
-### Sensors
-- **State**: Current TV state (`on`/`art_mode`/`standby`/`off`/`unknown`) —
-  `standby` means the panel state is genuinely ambiguous from available
-  evidence (equivalent to `idle` on the media player)
-- **Art Mode Status**: Art mode status (on/off/unknown)
-- **Current Artwork**: Currently displayed artwork ID
-- **Artwork Count**: Number of artworks in gallery
-- **Current Source**: Current input source
-- **Connection Status**: WebSocket connection status
-- **Error Count**: Cumulative error count (diagnostic)
-- **Last Update**: Last successful data update (diagnostic)
-- **Update Interval**: Current polling interval (diagnostic)
-
-### Buttons
-- **Random Artwork**: Select a random artwork
-- **Next Artwork**: Select the next artwork
-- **Previous Artwork**: Select the previous artwork
-
-### Number
-- **Art Brightness**: Adjust art mode brightness (0-100)
-- **Slideshow Duration**: Set slideshow interval (0-60 minutes, 0 = off)
-
-### Select
-- **Artwork**: Select artwork from gallery
-- **Matte Type**: Select frame/matte style
-- **Matte Color**: Select matte color
-- **Input Source**: Select TV input or mode (Art Mode, TV, HDMI 1-4)
+31 entities per TV.
 
 ### Media Player
-- **Samsung Frame TV**: Media player entity with source selection and volume
-  control. State is `on`/`idle`/`off`, where `idle` covers both confirmed Art
-  Mode (`art_mode_active: true` attribute) and ambiguous standby
+- **Samsung Frame TV**: source selection and volume control. State is
+  `on`/`idle`/`off`, where `idle` covers both confirmed Art Mode
+  (`art_mode_active: true` attribute) and ambiguous standby
   (`panel_state: "unknown"` attribute) — the toggle is safe in both cases
   because it only ever calls `turn_off` from `idle`, never `turn_on`. When no
   fresh power evidence is available at all, the entity keeps its last known
   state and sets `assumed_state`.
+
+### Switch
+- **Art Mode**: toggle Art Mode on/off
+- **Slideshow**: start/stop artwork rotation
+
+### Binary Sensor
+- **Art Mode Active**: whether the panel is confirmed showing artwork
+- **Motion Detection**: whether the TV's motion sensor is enabled
+
+### Sensor
+- **State**: current TV state (`on`/`art_mode`/`standby`/`off`/`unknown`) —
+  `standby` means the panel state is genuinely ambiguous from the available
+  evidence (equivalent to `idle` on the media player)
+- **Art Mode Status**: art mode status (on/off/unknown)
+- **Current Artwork**: currently displayed artwork ID
+- **Artwork Count**: number of artworks in the gallery — `unknown` rather
+  than `0` while the art WebSocket is down
+- **Current Source**: current input source
+- **Brightness Sensor**: the TV's ambient light reading
+- **Connection Status**: WebSocket connection status (diagnostic)
+- **Error Count**: cumulative error count (diagnostic)
+- **Last Update**: last successful data update (diagnostic)
+- **Update Interval**: current polling interval (diagnostic)
+
+### Select
+- **Artwork**: select artwork from the gallery
+- **Matte Type**: matte style, including `none` for no matte
+- **Matte Color**: matte colour
+- **Photo Filter**: filter applied to the current artwork
+- **Motion Sensitivity**: TV motion-sensor sensitivity
+- **Input Source**: TV input or mode (Art Mode, TV, HDMI 1-4)
+- **Power Off Behaviour**: what `turn_off` does — art mode or fully dark
+
+### Number
+- **Art Brightness**: art mode brightness (0-100)
+
+### Button
+- **Power On** / **Power Off**
+- **Art Mode On** / **Art Mode Off**
+- **Next Artwork** / **Previous Artwork** / **Random Artwork**
+- **Refresh**: force a poll
 
 ## Services
 
@@ -212,6 +222,10 @@ Check the logs for SmartThings API responses:
 
 - **SmartThings Integration** - Built-in Home Assistant integration (required)
 - **Vendored samsungtvws library** - Included for WebSocket communication
+
+## Changelog
+
+See [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 ## Credits
 

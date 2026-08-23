@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-08-23
+
+Resolves the 2026-08-22 three-lane end-to-end review: all 17 correctness
+findings (C1-C16 plus the v3.3.1 guard self-critique), and the second half of
+the over-engineering sweep. Config entry version is unchanged at 2 and no
+entity ids change, so an upgrade is transparent.
+
 ### Fixed
 
 - **`power_source_of_truth` was stamped `smartthings` for evidence the state
