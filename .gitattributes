@@ -1,0 +1,6 @@
+# Normalize line endings. Three files in this tree drifted to CRLF, which made
+# an unrelated edit look like a whole-file rewrite in review. Pin it so a
+# contributor on Windows cannot reintroduce the noise.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

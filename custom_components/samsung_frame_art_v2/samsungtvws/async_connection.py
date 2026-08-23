@@ -20,7 +20,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
 from . import connection, exceptions, helper
-from .command import SamsungTVCommand, SamsungTVSleepCommand
+from .command import SamsungTVCommand
 from .event import (
     IGNORE_EVENTS_AT_STARTUP,
     MS_CHANNEL_CONNECT_EVENT,
@@ -272,10 +272,6 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
         command: Union[SamsungTVCommand, Dict[str, Any]],
         delay: float,
     ) -> None:
-        if isinstance(command, SamsungTVSleepCommand):
-            await asyncio.sleep(command.delay)
-            return
-
         if isinstance(command, SamsungTVCommand):
             payload = command.get_payload()
         else:

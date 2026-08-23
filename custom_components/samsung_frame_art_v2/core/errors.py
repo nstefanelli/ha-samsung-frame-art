@@ -19,12 +19,6 @@ class FrameTVError(HomeAssistantError):
         self.details = details or {}
 
 
-class ConnectionError(FrameTVError):
-    """Error establishing or maintaining connection to TV."""
-
-    pass
-
-
 class CommandError(FrameTVError):
     """Error executing a command on the TV."""
 
@@ -36,21 +30,6 @@ class CommandError(FrameTVError):
     ):
         super().__init__(message, details)
         self.command = command
-
-
-class TimeoutError(FrameTVError):
-    """Operation timed out."""
-
-    def __init__(
-        self,
-        message: str,
-        operation: str | None = None,
-        timeout_seconds: float | None = None,
-        details: dict | None = None,
-    ):
-        super().__init__(message, details)
-        self.operation = operation
-        self.timeout_seconds = timeout_seconds
 
 
 class AuthenticationError(FrameTVError):
@@ -70,32 +49,3 @@ class SmartThingsError(FrameTVError):
     ):
         super().__init__(message, details)
         self.status_code = status_code
-
-
-class WebSocketError(FrameTVError):
-    """WebSocket communication error."""
-
-    pass
-
-
-class ArtModeError(FrameTVError):
-    """Error with art mode operations."""
-
-    pass
-
-
-class StateTransitionError(FrameTVError):
-    """Invalid state transition attempted."""
-
-    def __init__(
-        self,
-        message: str,
-        from_state: str | None = None,
-        to_state: str | None = None,
-        event: str | None = None,
-        details: dict | None = None,
-    ):
-        super().__init__(message, details)
-        self.from_state = from_state
-        self.to_state = to_state
-        self.event = event

@@ -156,10 +156,7 @@ class SmartThingsClient:
         self._last_success_time: float | None = None
         self._command_failures = 0
 
-    @property
-    def device_id(self) -> str:
-        """SmartThings device ID."""
-        return self._config.device_id
+
 
     @property
     def is_in_backoff(self) -> bool:
@@ -750,9 +747,6 @@ class SmartThingsClient:
         """Unmute audio."""
         return await self.execute_command("audioMute", "unmute")
 
-    def get_cached_status(self) -> dict | None:
-        """Get last cached status without making API call."""
-        return self._last_status
 
     def get_stats(self) -> dict[str, Any]:
         """Get client statistics for diagnostics."""

@@ -47,7 +47,7 @@ from .const import (
     POWER_SOURCE_SMARTTHINGS, POWER_SOURCE_WEBSOCKET, POWER_SOURCE_CACHED,
     REST_API_PORT, REST_API_TIMEOUT,
     MAX_CONNECTION_FAILURES, OFF_UPDATE_INTERVAL, TRANSITIONAL_UPDATE_INTERVAL,
-    THUMBNAIL_CACHE_TTL, THUMBNAIL_CACHE_MAX_SIZE, COMMAND_DEBOUNCE_SECONDS,
+    COMMAND_DEBOUNCE_SECONDS,
     DEFAULT_SLIDESHOW_DURATION, DEFAULT_SLIDESHOW_SHUFFLE, DEFAULT_SLIDESHOW_CATEGORY,
     TRIGGER_ART_MODE_ON, TRIGGER_ART_MODE_OFF, TRIGGER_ARTWORK_CHANGED,
     TRIGGER_TV_TURNED_ON, TRIGGER_TV_TURNED_OFF,
@@ -268,9 +268,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # a real elapsed-time value and wrongly rate-limit the very first
         # attempt for the rest of MAC_DISCOVERY_RETRY_INTERVAL.
         self._last_mac_discovery_attempt: float | None = None
-
-        # Thumbnail cache
-        self._thumbnail_cache: dict[str, tuple[bytes, float]] = {}
 
         # State tracking for triggers
         self._previous_tv_state: TVState | None = None
@@ -764,7 +761,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     def _fire_trigger_event(self, trigger_type: str) -> None:
         """Fire a device trigger event."""
         # Don't fire events during transitional states
-        if self._state_machine.is_in_transition:
+        if self._state_machine.is_transitioning:
             _LOGGER.debug("Suppressing %s trigger during transition", trigger_type)
             return
 
@@ -1933,46 +1930,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if self._art_api:
             if not await self._art_api.delete_artwork(content_id):
                 raise CommandError(f"Failed to delete artwork {content_id}", command="delete_artwork")
-            self._thumbnail_cache.pop(content_id, None)
             await self.async_request_refresh()
             return
         raise CommandError("Art API unavailable", command="delete_artwork")
-
-    async def async_get_thumbnail(self, content_id: str) -> bytes | None:
-        """Get artwork thumbnail."""
-        current_time = time.monotonic()
-
-        # Evict expired entries on access
-        self._evict_stale_thumbnails(current_time)
-
-        if content_id in self._thumbnail_cache:
-            data, timestamp = self._thumbnail_cache[content_id]
-            return data
-
-        if not self._art_api:
-            return None
-
-        data = await self._art_api.get_thumbnail(content_id)
-        if data:
-            if len(self._thumbnail_cache) >= THUMBNAIL_CACHE_MAX_SIZE:
-                oldest_id = min(self._thumbnail_cache, key=lambda k: self._thumbnail_cache[k][1])
-                del self._thumbnail_cache[oldest_id]
-            self._thumbnail_cache[content_id] = (data, current_time)
-        return data
-
-    def _evict_stale_thumbnails(self, current_time: float | None = None) -> None:
-        """Remove expired entries from the thumbnail cache."""
-        current_time = current_time or time.monotonic()
-        expired = [
-            cid for cid, (_, ts) in self._thumbnail_cache.items()
-            if current_time - ts >= THUMBNAIL_CACHE_TTL
-        ]
-        for cid in expired:
-            del self._thumbnail_cache[cid]
-
-    def clear_thumbnail_cache(self) -> None:
-        """Clear the thumbnail cache."""
-        self._thumbnail_cache.clear()
 
     async def async_set_matte(self, content_id: str, matte_type: str, matte_color: str = "neutral") -> None:
         """Set artwork matte."""
@@ -2209,7 +2169,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     def get_diagnostics(self) -> dict[str, Any]:
         """Get diagnostic data."""
         return {
-            "state_machine": self._state_machine.get_state_info(),
+            "state_machine": self._state_machine.get_stats(),
             "websocket": self._ws_manager.get_stats(),
             "art_api": self._art_api.get_stats() if self._art_api else None,
             "smartthings": self._st_client.get_stats() if self._st_client else None,

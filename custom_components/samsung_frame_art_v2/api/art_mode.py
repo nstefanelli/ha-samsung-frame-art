@@ -75,12 +75,6 @@ class ArtModeData:
         """Number of available artworks."""
         return len(self.artwork_list)
 
-    @property
-    def current_artwork_id(self) -> str | None:
-        """ID of current artwork if available."""
-        if self.current_artwork:
-            return self.current_artwork.get("content_id")
-        return None
 
 
 class ArtModeAPI:
@@ -148,10 +142,6 @@ class ArtModeAPI:
         """Consecutive failure count."""
         return self._backoff.failure_count
 
-    @property
-    def last_data(self) -> ArtModeData | None:
-        """Last fetched data (may be stale)."""
-        return self._last_data
 
     @property
     def is_available(self) -> bool:
@@ -400,38 +390,6 @@ class ArtModeAPI:
 
         return data
 
-    async def get_art_mode_status(self, timeout: float | None = None) -> str:
-        """Get current art mode status.
-
-        Returns:
-            "on", "off", or "unavailable"
-        """
-        if self.is_in_backoff or not self.is_available:
-            return "unavailable"
-
-        timeout = timeout or self._config.default_timeout
-
-        try:
-            status = await asyncio.wait_for(
-                self._art.get_artmode(),
-                timeout=timeout,
-            )
-            self._backoff.record_success()
-
-            if isinstance(status, str):
-                return status.lower()
-            elif isinstance(status, dict):
-                return status.get("value", "").lower()
-            return "unavailable"
-
-        except asyncio.TimeoutError:
-            self._backoff.record_failure()
-            _LOGGER.debug("Art mode status timeout")
-            return "unavailable"
-        except Exception as err:
-            self._backoff.record_failure(err)
-            _LOGGER.debug("Art mode status error: %s", err)
-            return "unavailable"
 
     async def select_artwork(
         self,
@@ -662,36 +620,6 @@ class ArtModeAPI:
         except Exception as err:
             _LOGGER.error("Set slideshow error: %s", err)
             return False
-
-    async def get_thumbnail(
-        self,
-        content_id: str,
-        timeout: float = 10.0,
-    ) -> bytes | None:
-        """Get artwork thumbnail.
-
-        Args:
-            content_id: Artwork content ID
-            timeout: Operation timeout
-
-        Returns:
-            Thumbnail image data or None
-        """
-        if not self.is_available:
-            return None
-
-        try:
-            data = await asyncio.wait_for(
-                self._art.get_thumbnail(content_id),
-                timeout=timeout,
-            )
-            return data
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Get thumbnail timeout: %s", content_id)
-            return None
-        except Exception as err:
-            _LOGGER.debug("Get thumbnail error: %s", err)
-            return None
 
     async def set_favorite(
         self,

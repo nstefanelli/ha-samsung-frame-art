@@ -16,7 +16,7 @@ import random
 from pathlib import Path
 import asyncio
 import aiohttp
-from typing import Any, Dict, List, Optional, Union, Callable, Awaitable
+from typing import Any, Dict, Optional, Callable
 from urllib.parse import urlparse
 import uuid
 
@@ -300,25 +300,7 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
     # of them hit the TV's REST API, a wake-capable path. Removed along with
     # the async_rest import.
 
-    async def get_api_version(self):
-        data = await self._send_art_request(
-            {"request": "get_api_version"}
-        )
-        if not data:
-            data = await self._send_art_request(
-                {"request": "api_version"}
-            )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data["version"]
 
-    async def get_device_info(self):
-        data = await self._send_art_request(
-            {"request": "get_device_info"}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
 
     async def available(self, category=None, timeout=4):
         '''
@@ -365,30 +347,7 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
         data = json.loads(data['data'])
         return next(iter(item for item in data if item['item'] == setting), data)
 
-    async def get_auto_rotation_status(self):
-        data = await self._send_art_request(
-            {"request": "get_auto_rotation_status"}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
  
-    async def set_auto_rotation_status(self, duration=0, type=True, category=2):
-        '''
-        duration is "off" or "number" where number is duration in minutes. set 0 for 'off'
-        slide show type can be "slideshow" or "shuffleslideshow", set True for shuffleslideshow
-        category is 'MY-C0004' or 'MY-C0002' where 4 is favourites, 2 is my pictures, and 8 is store
-        '''
-        data = await self._send_art_request(
-            {   "request": "set_auto_rotation_status",
-                "value": str(duration) if duration > 0 else "off",
-                "category_id": "MY-C000{}".format(category),
-                "type": "shuffleslideshow" if type else "slideshow"
-            }
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
 
     async def get_slideshow_status(self):
         data = await self._send_art_request(
@@ -434,42 +393,9 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
             raise exceptions.ResponseError("No response from TV")
         return data
         
-    async def get_color_temperature(self):
-        data = await self._send_art_request(
-            {"request": "get_color_temperature"}
-        )
-        if not data:
-            data = await self.get_artmode_settings('color_temperature')
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
 
-    async def set_color_temperature(self, value):
-        # "-5" to "5"
-        data = await self._send_art_request(
-            {"request": "set_color_temperature", "value": value}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
         
-    async def set_brightness_sensor_setting(self, value):
-        value = "on" if is_true(value) else "off"
-        data = await self._send_art_request(
-            {"request": "set_brightness_sensor_setting", "value": value}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
         
-    async def set_motion_timer(self, value):
-        # "off", "5", "15", "30", "60", "120","240" 
-        data = await self._send_art_request(
-            {"request": "set_motion_timer", "value": value}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data
         
     async def set_motion_sensitivity(self, value):
         # "1" to "3"
@@ -480,78 +406,6 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
             raise exceptions.ResponseError("No response from TV")
         return data
  
-    async def get_thumbnail_list(self, content_id_list=[]):
-        if isinstance(content_id_list, str):
-            content_id_list=[content_id_list]
-        content_id_list=[{"content_id": id} for id in content_id_list]
-        data = await self._send_art_request(
-            {
-                "request": "get_thumbnail_list",
-                "content_id_list": content_id_list,
-                "conn_info": {
-                    "d2d_mode": "socket",
-                    "connection_id": random.randrange(4 * 1024 * 1024 * 1024),
-                    "id": self.get_uuid(),
-                }
-            }
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        conn_info = json.loads(data["conn_info"])
-        ssl_context = get_ssl_context() if conn_info.get('secured', False) else None
-        reader, writer = await asyncio.open_connection(conn_info['ip'], int(conn_info['port']), ssl=ssl_context)
-        try:
-            total_num_thumbnails = 1
-            current_thumb = -1
-            thumbnail_data_dict = {}
-            while current_thumb+1 < total_num_thumbnails:
-                header_len = int.from_bytes(await reader.readexactly(4), "big")
-                header = json.loads(await reader.readexactly(header_len))
-                thumbnail_data_len = int(header["fileLength"])
-                current_thumb = int(header["num"])
-                total_num_thumbnails = int(header["total"])
-                filename = "{}.{}".format(header["fileID"], header["fileType"])
-                thumbnail_data_dict[filename] = await reader.readexactly(thumbnail_data_len)
-            return thumbnail_data_dict
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    async def get_thumbnail(self, content_id_list=[], as_dict=False):
-        if isinstance(content_id_list, str):
-            content_id_list=[content_id_list]
-        thumbnail_data_dict = {}
-        thumbnail_data = None
-        for content_id in content_id_list:
-            data = await self._send_art_request(
-                {
-                    "request": "get_thumbnail",
-                    "content_id": content_id,
-                    "conn_info": {
-                        "d2d_mode": "socket",
-                        "connection_id": random.randrange(4 * 1024 * 1024 * 1024),
-                        "id": self.get_uuid()
-                    }
-                }
-            )
-            if not data:
-                raise exceptions.ResponseError("No response from TV")
-            conn_info = json.loads(data["conn_info"])
-            # Use SSL if connection is secured (matching get_thumbnail_list behavior)
-            ssl_context = get_ssl_context() if conn_info.get('secured', False) else None
-            reader, writer = await asyncio.open_connection(conn_info['ip'], int(conn_info['port']), ssl=ssl_context)
-            try:
-                header_len = int.from_bytes(await reader.readexactly(4), "big")
-                header = json.loads(await reader.readexactly(header_len))
-                thumbnail_data_len = int(header["fileLength"])
-                thumbnail_data = await reader.readexactly(thumbnail_data_len)
-                filename = "{}.{}".format(header["fileID"], header["fileType"])
-                thumbnail_data_dict[filename] = thumbnail_data
-            finally:
-                writer.close()
-                await writer.wait_closed()
-        return thumbnail_data_dict if as_dict else list(thumbnail_data_dict.values()) if len(content_id_list) > 1 else thumbnail_data
-
     async def upload(self, file, matte="shadowbox_polar", portrait_matte="shadowbox_polar", file_type="png", date=None, timeout=10, CHUNK_SIZE=64*1024):
         '''
         NOTE: both id's and request_id have to be the same
@@ -710,30 +564,8 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
             raise exceptions.ResponseError("No response from TV")
         return data["value"]
 
-    async def set_artmode(self, mode):
-        mode = "on" if is_true(mode) else "off"
-        await self._send_art_request(
-            {
-                "request": "set_artmode_status",
-                "value": mode,
-            }
-        )
         
-    async def get_rotation(self):
-        data = await self._send_art_request(
-            {"request": "get_current_rotation"}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return data.get("current_rotation_status",0)
 
-    async def get_photo_filter_list(self):
-        data = await self._send_art_request(
-            {"request": "get_photo_filter_list"}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return json.loads(data["filter_list"])
 
     async def set_photo_filter(self, content_id, filter_id):
         # Local patch (2026-08-04): verify the TV answered, like every other
@@ -750,13 +582,6 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
             raise exceptions.ResponseError("No response from TV")
         return data
 
-    async def get_matte_list(self, include_colour=False):
-        data = await self._send_art_request(
-            {"request": "get_matte_list"}
-        )
-        if not data:
-            raise exceptions.ResponseError("No response from TV")
-        return (json.loads(data["matte_type_list"]), json.loads(data.get("matte_color_list"))) if include_colour else json.loads(data["matte_type_list"])
 
     async def change_matte(self, content_id, matte_id=None, portrait_matte=None):
         '''

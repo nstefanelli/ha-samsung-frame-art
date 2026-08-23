@@ -152,15 +152,7 @@ class WebSocketManager:
             )
         )
 
-    @property
-    def host(self) -> str:
-        """TV host address."""
-        return self._config.host
 
-    @property
-    def port(self) -> int:
-        """WebSocket port."""
-        return self._config.port
 
     @property
     def is_connected(self) -> bool:

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, Any
 
@@ -163,18 +163,6 @@ class StateEvent(Enum):
     TRANSITION_TIMEOUT = auto()
 
 
-@dataclass
-class StateContext:
-    """Context data for state transitions.
-
-    Provides additional information about the event source
-    and any associated data.
-    """
-
-    timestamp: float = field(default_factory=time.monotonic)
-    source: str = ""
-    data: dict = field(default_factory=dict)
-
 
 @dataclass
 class StateHistoryEntry:
@@ -208,15 +196,15 @@ class TVStateMachine:
         sm = TVStateMachine(on_state_change=on_state_change)
 
         # User powers off TV
-        sm.handle_event(StateEvent.CMD_POWER_OFF)
+        sm.process_event(StateEvent.CMD_POWER_OFF)
         # State is now POWERING_OFF
 
         # WebSocket sends art_mode_off during shutdown - IGNORED
-        sm.handle_event(StateEvent.WS_ART_MODE_OFF)
+        sm.process_event(StateEvent.WS_ART_MODE_OFF)
         # State still POWERING_OFF (event not in transition table)
 
         # SmartThings confirms power off
-        sm.handle_event(StateEvent.ST_SWITCH_OFF)
+        sm.process_event(StateEvent.ST_SWITCH_OFF)
         # State is now OFF
     """
 
@@ -252,26 +240,6 @@ class TVStateMachine:
     def is_transitioning(self) -> bool:
         """Check if in a transitional state."""
         return self._state.is_transitional
-
-    @property
-    def is_in_transition(self) -> bool:
-        """Alias for is_transitioning."""
-        return self._state.is_transitional
-
-    @property
-    def is_on(self) -> bool:
-        """Check if TV is in any 'on' state."""
-        return self._state.is_on
-
-    @property
-    def is_off(self) -> bool:
-        """Check if TV is definitely off."""
-        return self._state.is_off
-
-    @property
-    def in_art_mode(self) -> bool:
-        """Check if TV is in art mode."""
-        return self._state.is_art_mode
 
     @property
     def previous_stable_state(self) -> TVPowerState:
@@ -336,22 +304,16 @@ class TVStateMachine:
             except Exception as err:
                 _LOGGER.error("Error in state change callback: %s", err)
 
-    def handle_event(
-        self,
-        event: StateEvent,
-        context: StateContext | None = None,
-    ) -> bool:
+    def process_event(self, event: StateEvent) -> bool:
         """Process a state event.
 
         Args:
             event: The event to process
-            context: Optional context with source and data
 
         Returns:
             True if the event caused a state transition
         """
-        ctx = context or StateContext()
-        source = ctx.source or event.name
+        source = event.name
 
         # Check for transition timeout first
         if self.is_transitioning:
@@ -441,7 +403,7 @@ class TVStateMachine:
     def force_state(self, state: TVPowerState, source: str = "force") -> None:
         """Force a specific state (for initialization or recovery).
 
-        Use sparingly - prefer handle_event for normal operation.
+        Use sparingly - prefer process_event for normal operation.
         """
         if state == self._state:
             return
@@ -495,21 +457,6 @@ class TVStateMachine:
                 self._history[-1].timestamp if self._history else None
             ),
         }
-
-    def get_state_info(self) -> dict[str, Any]:
-        """Alias for get_stats()."""
-        return self.get_stats()
-
-    def process_event(self, event: StateEvent) -> bool:
-        """Process a state event (alias for handle_event).
-
-        Args:
-            event: The event to process
-
-        Returns:
-            True if the event caused a state transition
-        """
-        return self.handle_event(event)
 
     def check_transition_timeout(self) -> None:
         """Public method to check for transition timeout."""

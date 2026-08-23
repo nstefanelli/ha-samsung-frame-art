@@ -60,18 +60,6 @@ class SamsungTVAsyncRest(connection.SamsungTVWSBaseConnection):
         _LOGGING.debug("Get device info via rest api")
         return await self._rest_request("")
 
-    async def rest_app_status(self, app_id: str) -> Dict[str, Any]:
-        _LOGGING.debug("Get app %s status via rest api", app_id)
-        return await self._rest_request("applications/" + app_id)
 
-    async def rest_app_run(self, app_id: str) -> Dict[str, Any]:
-        _LOGGING.debug("Run app %s via rest api", app_id)
-        return await self._rest_request("applications/" + app_id, "POST")
 
-    async def rest_app_close(self, app_id: str) -> Dict[str, Any]:
-        _LOGGING.debug("Close app %s via rest api", app_id)
-        return await self._rest_request("applications/" + app_id, "DELETE")
 
-    async def rest_app_install(self, app_id: str) -> Dict[str, Any]:
-        _LOGGING.debug("Install app %s via rest api", app_id)
-        return await self._rest_request("applications/" + app_id, "PUT")

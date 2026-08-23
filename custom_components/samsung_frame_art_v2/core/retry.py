@@ -9,7 +9,7 @@ import asyncio
 import logging
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TypeVar, Callable, Awaitable, Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -105,11 +105,6 @@ class ExponentialBackoff:
         """Total failures since creation."""
         return self._total_failures
 
-    @property
-    def last_failure_time(self) -> float:
-        """Monotonic timestamp of last failure."""
-        return self._last_failure_time
-
     def record_success(self) -> None:
         """Record a successful operation, reset backoff state.
 
@@ -162,6 +157,7 @@ class ExponentialBackoff:
         )
 
         return delay
+
 
     def reset(self) -> None:
         """Fully reset backoff state."""
@@ -321,6 +317,3 @@ class RateLimiter:
                 await asyncio.sleep(wait_time)
             self._last_call = time.monotonic()
 
-    def reset(self) -> None:
-        """Reset the rate limiter."""
-        self._last_call = 0
