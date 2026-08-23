@@ -22,6 +22,8 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from samsung_frame_art_v2.const import (
     ArtModeStatus,
+    POWER_SOURCE_CACHED,
+    POWER_SOURCE_WEBSOCKET,
     TRIGGER_TV_TURNED_OFF,
     TVState,
 )
@@ -815,6 +817,59 @@ class TestCommandPaths:
         coordinator.async_request_refresh = AsyncMock()
         await coordinator.async_power_on()
         coordinator.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_power_on_from_cached_art_sends_real_power_on(self) -> None:
+        """Stale ART must not be trusted to dispatch exit-art-mode.
+
+        Observed on the bedroom LS03B 2026-08-22: after a power-off from art
+        the panel is physically dark, but `switch=off` cannot separate art
+        from dark on that model (no powerConsumption, tvChannelName stale
+        since 2025-12), so the machine stays in ART_MODE with the power truth
+        marked `cached`. `async_power_on()` then dispatched
+        `set_input_source` — an exit-art-mode command — at a dark TV instead
+        of an actual power-on.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._power_truth_source = POWER_SOURCE_CACHED
+        coordinator._st_input_source = "HDMI3"
+        coordinator._st_client.set_input_source = AsyncMock(return_value=True)
+        coordinator._st_client.power_on = AsyncMock(return_value=True)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator._ws_manager = _ws(connected=False)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_power_on()
+
+        coordinator._st_client.set_input_source.assert_not_awaited()
+        coordinator._st_client.power_on.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_power_on_from_confirmed_art_still_exits_art_mode(
+        self,
+    ) -> None:
+        """A freshly confirmed ART panel keeps the exit-art-mode path."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._power_truth_source = POWER_SOURCE_WEBSOCKET
+        coordinator._st_input_source = "HDMI3"
+        coordinator._st_client.set_input_source = AsyncMock(return_value=True)
+        coordinator._st_client.power_on = AsyncMock(return_value=True)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator._ws_manager = _ws(connected=False)
+        coordinator.async_request_refresh = AsyncMock()
+
+        await coordinator.async_power_on()
+
+        coordinator._st_client.set_input_source.assert_awaited_once_with(
+            "HDMI3"
+        )
+        coordinator._st_client.power_on.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_power_off_requests_refresh_after_success(self) -> None:

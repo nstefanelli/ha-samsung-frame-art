@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-08-22
+
+### Fixed
+
+- **`turn_on` aimed an exit-art-mode command at a dark panel.**
+  `async_power_on()` branched to exit-art-mode on `art_mode_status == ON`
+  alone. On the bedroom LS03B a `switch=off` cannot separate art from dark
+  (that model reports no `powerConsumption`, and its `tvChannelName` has been
+  blank since 2025-12-29), so after a power-off from art the state machine
+  stays in `ART_MODE` with the power truth marked `cached` — a remembered
+  state, not an observed one. `turn_on` then dispatched
+  `set_input_source` at a physically dark TV instead of powering it on.
+  Observed live on 2026-08-22 at 16:22 (`power_source_of_truth: cached`,
+  `local_data_stale: true`). The exit-art-mode branch now additionally
+  requires the power truth to be something other than `cached`, i.e. an
+  actually-confirmed lit art panel; a remembered `ART_MODE` takes the real
+  power-on path.
+
+### Notes
+
+- The sticky `ART_MODE` state itself is **not** fixed here and is not
+  fixable from this panel's telemetry. A hypothesis that the dropped
+  `go_to_standby` art-WS event was the cause was tested across four
+  transitions on 2026-08-22 and **rejected**: `on -> art` never emits it
+  (so it is unambiguous), but `art -> dark` emitted it only once in two
+  attempts — it arrives only when a socket happens to be open at the instant
+  the panel drops, and the power-off path disconnects first. Handling it
+  would be opportunistic, not a fix.
+
 ## [3.3.0] - 2026-08-04
 
 Ground-up redesign of power-state evidence and availability, triggered by a

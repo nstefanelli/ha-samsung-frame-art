@@ -18,7 +18,11 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from samsung_frame_art_v2.const import ArtModeStatus, TVState
+from samsung_frame_art_v2.const import (
+    ArtModeStatus,
+    POWER_SOURCE_WEBSOCKET,
+    TVState,
+)
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
 from samsung_frame_art_v2.core.errors import AuthenticationError, CommandError
 from samsung_frame_art_v2.core.state_machine import StateEvent, TVPowerState
@@ -206,6 +210,10 @@ class TestArtModeExitCheck:
     async def test_failed_input_source_falls_through_to_key_power(self) -> None:
         coordinator = _build_coordinator()
         coordinator._state_machine.force_state(TVPowerState.ART_MODE, source="test")
+        # The exit-art-mode path requires a *confirmed* art panel: a merely
+        # remembered ART_MODE (power truth `cached`) means "art or dark" and
+        # now takes the real power-on branch instead.
+        coordinator._power_truth_source = POWER_SOURCE_WEBSOCKET
         coordinator._st_input_source = "HDMI3"
         coordinator._st_client.set_input_source = AsyncMock(return_value=False)
         coordinator._ws_manager = MagicMock()

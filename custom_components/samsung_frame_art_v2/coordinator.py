@@ -1614,7 +1614,16 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # OFFLINE device is accepted by the API but silently dropped.
         st_online = await self._async_st_online(force=True)
 
-        if self.art_mode_status == ArtModeStatus.ON:
+        # A remembered ART_MODE is not licence to dispatch exit-art-mode. On
+        # `switch=off` the LS03B cannot separate art from dark (no
+        # powerConsumption, tvChannelName stale), so the machine can sit in
+        # ART_MODE while the panel is physically dark — with the power truth
+        # marked `cached`. Sending set_input_source there aims an
+        # exit-art-mode command at a dark TV instead of powering it on.
+        if (
+            self.art_mode_status == ArtModeStatus.ON
+            and self._power_truth_source != POWER_SOURCE_CACHED
+        ):
             # Exit art mode
             if self._st_client and st_online is not False and self._st_input_source:
                 st_ok = False
