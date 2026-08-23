@@ -142,8 +142,6 @@ class FrameTVArtworkCountSensor(FrameTVEntity, SensorEntity):
         sensor state a confident, wrong number and write it to long-term
         statistics for as long as the pairing stayed broken.
         """
-        if not self.coordinator.is_connected:
-            return None
         return self.coordinator.artwork_count
 
 

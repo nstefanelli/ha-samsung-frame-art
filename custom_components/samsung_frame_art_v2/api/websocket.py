@@ -346,6 +346,16 @@ class WebSocketManager:
         )
         return remote, art
 
+    @property
+    def connect_in_progress(self) -> bool:
+        """Is a connect holding the lock right now?
+
+        A caller that only wants teardown can use this to avoid queueing
+        behind a handshake — on an unpaired TV that handshake runs a measured
+        16.4s before failing (2026-08-23).
+        """
+        return self._connect_lock.locked()
+
     async def disconnect(self, *, notify: bool = True) -> None:
         """Close all WebSocket connections (lock-serialized).
 

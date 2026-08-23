@@ -91,7 +91,9 @@ class FrameTVRandomArtworkButton(FrameTVArtEntity, ButtonEntity):
     @property
     def available(self) -> bool:
         """Available while there is more than one artwork to shuffle between."""
-        return super().available and self.coordinator.artwork_count > 1
+        # `artwork_count` is None until the gallery has actually been read
+        # (C17); None > 1 would raise.
+        return super().available and (self.coordinator.artwork_count or 0) > 1
 
     async def async_press(self) -> None:
         """Show a random artwork."""

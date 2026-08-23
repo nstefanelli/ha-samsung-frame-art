@@ -815,7 +815,7 @@ class TestArtSensorsDoNotInventValues:
     def test_count_is_reported_when_the_session_is_live(self) -> None:
         coordinator = _build_coordinator()
         coordinator._ws_manager = MagicMock(is_connected=True)
-        coordinator._artwork_list = [{"content_id": "a"}, {"content_id": "b"}]
+        coordinator._note_artwork_list([{"content_id": "a"}, {"content_id": "b"}])
         count, _current = self._sensors(coordinator)
 
         assert count.native_value == 2
@@ -824,7 +824,7 @@ class TestArtSensorsDoNotInventValues:
         """Zero is a real reading when we can actually see the gallery."""
         coordinator = _build_coordinator()
         coordinator._ws_manager = MagicMock(is_connected=True)
-        coordinator._artwork_list = []
+        coordinator._note_artwork_list([])
         count, _current = self._sensors(coordinator)
 
         assert count.native_value == 0
@@ -1137,3 +1137,153 @@ class TestBackoffDelayMaths:
             )
 
         assert delays == pytest.approx([0.001, 0.003, 0.009], rel=1e-6)
+
+
+# =========================================================================
+# v3.4.1 — findings from the 2026-08-23 live perf measurement
+# =========================================================================
+
+
+class TestArtworkCountNeedsAnObservation:
+    """C17 — a second false-zero path, found live on 2026-08-23.
+
+    C10 fixed "the art WebSocket is down" by returning None when
+    disconnected. Measurement found the other half: the bedroom TV, powered
+    and WS **connected** but on a regular input rather than art mode,
+    reported `artwork_count: 0` against a gallery holding 41 artworks.
+    `_artwork_list` is only populated while `tv_state == ART_MODE`, and
+    `_clear_art_caches()` had emptied it on the previous disconnect — so an
+    empty list meant "never looked", not "nothing there", and the sensor
+    could not tell those apart.
+    """
+
+    def test_count_is_unknown_until_the_gallery_is_actually_read(self) -> None:
+        coordinator = _build_coordinator()
+
+        assert coordinator.artwork_count is None
+
+    def test_count_is_unknown_while_connected_but_not_in_art_mode(self) -> None:
+        """The measured case: connected, powered, on an input."""
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+
+        assert coordinator.artwork_count is None
+
+    def test_an_observed_gallery_reports_its_size(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._note_artwork_list([{"content_id": "a"}, {"content_id": "b"}])
+
+        assert coordinator.artwork_count == 2
+
+    def test_an_observed_empty_gallery_really_is_zero(self) -> None:
+        """Zero is a real reading once we have actually looked."""
+        coordinator = _build_coordinator()
+        coordinator._note_artwork_list([])
+
+        assert coordinator.artwork_count == 0
+
+    def test_losing_the_session_makes_the_count_unknown_again(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._note_artwork_list([{"content_id": "a"}])
+        assert coordinator.artwork_count == 1
+
+        coordinator._clear_art_caches()
+
+        assert coordinator.artwork_count is None
+
+    def test_random_artwork_button_survives_an_unknown_count(self) -> None:
+        """`artwork_count > 1` would raise TypeError against None."""
+        from samsung_frame_art_v2.button import FrameTVRandomArtworkButton
+
+        coordinator = _build_coordinator()
+        coordinator._st_enabled = True
+        coordinator._ws_manager = MagicMock(is_connected=True)
+
+        button = FrameTVRandomArtworkButton(coordinator, coordinator.entry)
+
+        assert button.available is False
+
+
+class TestCommandsDoNotQueueBehindADoomedHandshake:
+    """Perf 8, measured 2026-08-23.
+
+    `connect()` holds `_connect_lock` for the whole handshake, and on the
+    living-room TV that handshake takes a measured 16.4s before timing out
+    (the art socket alone eats exactly its 15s `connect_timeout`). The
+    post-power-off `disconnect()` serialises on the same lock, so a power-off
+    the user just pressed sat behind a connect attempt that was going to fail
+    anyway. The power-off itself had already succeeded at the cloud — only
+    the local teardown was waiting.
+
+    `wait_for` is the wrong tool here: it would cancel the teardown, possibly
+    while it holds the lock, which is the exact hazard the lock exists to
+    prevent. Hand it to the loop instead, so it still runs to completion.
+    """
+
+    @staticmethod
+    def _powered_off_coordinator(*, connect_in_progress: bool):
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._st_client.power_off = AsyncMock(return_value=True)
+        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator.async_request_refresh = AsyncMock()
+        manager = MagicMock()
+        manager.is_connected = True
+        manager.connect_in_progress = connect_in_progress
+        manager.disconnect = AsyncMock()
+        coordinator._ws_manager = manager
+        return coordinator, manager
+
+    @pytest.mark.asyncio
+    async def test_power_off_does_not_await_a_blocked_disconnect(self) -> None:
+        coordinator, manager = self._powered_off_coordinator(
+            connect_in_progress=True
+        )
+
+        await coordinator.async_power_off()
+
+        # Still torn down — just handed to the loop instead of awaited.
+        coordinator.hass.async_create_task.assert_called_once()
+        manager.disconnect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_power_off_awaits_the_disconnect_when_nothing_blocks(
+        self,
+    ) -> None:
+        """Unchanged behaviour when there is no connect in flight."""
+        coordinator, manager = self._powered_off_coordinator(
+            connect_in_progress=False
+        )
+
+        await coordinator.async_power_off()
+
+        manager.disconnect.assert_awaited_once()
+        coordinator.hass.async_create_task.assert_not_called()
+
+    def test_manager_reports_a_connect_in_progress(self) -> None:
+        """The predicate is the lock itself — no second piece of state."""
+        from samsung_frame_art_v2.api.websocket import (
+            WebSocketConfig,
+            WebSocketManager,
+        )
+
+        manager = WebSocketManager(MagicMock(), WebSocketConfig(host="1.2.3.4"))
+
+        assert manager.connect_in_progress is False
+
+
+class TestArtApiTimeoutIsGone:
+    """Perf 7 was refuted by measurement, so the constant has no job.
+
+    The claim was that `check_status_only` burns a guaranteed 4s default
+    timeout on every poll while the TV sits on an HDMI input. Measured in
+    exactly that state on 2026-08-23 — powered, `art_mode_status: off`, WS
+    connected — a full refresh took 0.39s. There is no 4s burn to fix, so the
+    ponytail lane's call to delete the unused constant stands.
+    """
+
+    def test_constant_is_removed(self) -> None:
+        from samsung_frame_art_v2 import const
+
+        assert not hasattr(const, "ART_API_TIMEOUT")

@@ -210,6 +210,11 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # State cache (from old coordinator for compatibility)
         self._art_mode_supported: bool | None = None
         self._artwork_list: list[dict] = []
+        # Whether `_artwork_list` reflects an actual read of the gallery.
+        # Without this an empty list means both "nothing there" and "never
+        # looked", and the count sensor published a confident 0 for both
+        # (C10, and C17 for the connected-but-not-in-art case).
+        self._artwork_list_observed = False
         self._current_artwork: dict | None = None
         self._slideshow_status: dict | None = None
 
@@ -401,8 +406,22 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return self._current_artwork
 
     @property
-    def artwork_count(self) -> int:
+    def artwork_count(self) -> int | None:
+        """How many artworks are on the TV, or None if we have not looked.
+
+        The gallery is only fetched while the panel is in art mode, so a
+        powered TV sitting on an HDMI input has no gallery data even with a
+        healthy WebSocket — measured live 2026-08-23 against a TV holding 41
+        artworks (C17).
+        """
+        if not self._artwork_list_observed:
+            return None
         return len(self._artwork_list)
+
+    def _note_artwork_list(self, artwork_list: list[dict]) -> None:
+        """Record a real observation of the gallery."""
+        self._artwork_list = artwork_list
+        self._artwork_list_observed = True
 
     @property
     def slideshow_status(self) -> dict | None:
@@ -635,6 +654,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     def _clear_art_caches(self) -> None:
         """Drop art-mode data that can no longer be trusted."""
         self._artwork_list = []
+        self._artwork_list_observed = False
         self._current_artwork = None
         self._slideshow_status = None
         self._art_brightness = None
@@ -1084,7 +1104,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             return True
 
         if self.tv_state == TVState.ART_MODE:
-            self._artwork_list = art_data.artwork_list
+            self._note_artwork_list(art_data.artwork_list)
             self._current_artwork = art_data.current_artwork
             self._slideshow_status = art_data.slideshow_status
             self._art_brightness = art_data.brightness
@@ -1834,6 +1854,30 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         raise CommandError("Failed to power on TV", command="power_on")
 
+    async def _async_release_session_after_command(self) -> None:
+        """Tear the local session down without making the user wait (Perf 8).
+
+        `disconnect()` serialises on the manager's connect lock, so a
+        post-command teardown queues behind an in-flight handshake — a
+        measured 16.4s on an unpaired TV (2026-08-23), all of it after the
+        command itself had already succeeded at the cloud.
+
+        `asyncio.wait_for` is the wrong tool: it would cancel the teardown,
+        possibly while it holds the lock mid-tear-down, which is precisely
+        the hazard that lock exists to prevent. Hand it to the loop instead —
+        it still runs to completion, just not on the command's critical path.
+        """
+        if self._ws_manager.connect_in_progress:
+            _LOGGER.debug(
+                "Deferring session teardown for %s: a connect is in flight",
+                self._host,
+            )
+            self.hass.async_create_task(
+                self._ws_manager.disconnect(notify=False)
+            )
+            return
+        await self._ws_manager.disconnect(notify=False)
+
     async def async_power_off(self) -> None:
         """Turn off the TV."""
         # Signal power-off to state machine FIRST (prevents WebSocket event confusion)
@@ -1855,7 +1899,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 )
             if st_ok:
                 self._st_client.invalidate_health_cache()
-                await self._ws_manager.disconnect(notify=False)
+                await self._async_release_session_after_command()
                 _LOGGER.info("SmartThings power off sent to %s", self._host)
                 # Resolve POWERING_OFF promptly instead of leaving the entity
                 # on a pending command for a whole poll interval (C#7).
@@ -1885,7 +1929,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 if success:
                     if self._st_client:
                         self._st_client.invalidate_health_cache()
-                    await self._ws_manager.disconnect(notify=False)
+                    await self._async_release_session_after_command()
                     _LOGGER.info("KEY_POWER sent to %s", self._host)
                     await self.async_request_refresh()
                     return

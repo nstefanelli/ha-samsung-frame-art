@@ -1108,9 +1108,9 @@ class TestDiagnostics:
         hass = _build_hass()
         entry = _build_entry()
         coordinator = _build_coordinator(entry, hass)
-        coordinator._artwork_list = [
-            {"content_id": "MY_F0001", "file_name": "kids_at_the_beach.jpg"}
-        ]
+        coordinator._note_artwork_list(
+            [{"content_id": "MY_F0001", "file_name": "kids_at_the_beach.jpg"}]
+        )
         coordinator._ws_manager.get_stats = MagicMock(
             return_value={"host": "192.168.1.100", "connected": False}
         )

@@ -59,15 +59,6 @@ DEFAULT_UPDATE_INTERVAL = 30
 # Connection and API constants
 REST_API_PORT = 8001
 REST_API_TIMEOUT = 1.0
-# Unused today. NOT swept with the rest of the dead constants (2026-08-23):
-# the performance lane wants `check_status_only` wired up to it, because that
-# probe currently burns a guaranteed 4s default timeout on every poll while
-# the TV is on an HDMI input. Deleting it now would quietly foreclose that
-# option, and wiring it up now would be an unmeasured performance change —
-# so it waits for the measurement in Phase 5, which then either uses it or
-# deletes it.
-ART_API_TIMEOUT = 2.0
-
 MAX_CONNECTION_FAILURES = 3
 
 # Exponential backoff configuration (v3.0+)

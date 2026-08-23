@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-08-23
+
+First release driven by measurement rather than by code reading. The
+performance lane was finally sampled on live hardware (both TVs powered on
+and back off under debug logging); results in the repo this was extracted
+from. Headline: a refresh costs 0.04-0.18 s in standby and **0.39 s on a
+powered TV with a healthy WebSocket** — but **16.3-16.5 s on a TV whose
+pairing is pending**, because the art socket eats its full 15 s
+`connect_timeout` on every attempt. The powered path is not slow; the doomed
+handshake is the entire cost.
+
+### Fixed
+
+- **`artwork_count` had a second false-zero path (C17).** v3.4.0 fixed "the
+  art WebSocket is down" by reporting unknown while disconnected. Measurement
+  found the other half: a TV powered and **connected** but sitting on a
+  regular input reported `0` against a gallery holding 41 artworks. The
+  gallery is only fetched in art mode, and `_clear_art_caches()` empties it on
+  every disconnect — so an empty list meant both "nothing there" and "never
+  looked", and the sensor could not tell them apart. The count is now backed
+  by an explicit observation flag: unknown until the gallery has actually been
+  read, and `0` only when a real read came back empty.
+
+- **A power-off could queue behind a handshake that was going to fail
+  anyway.** `connect()` holds the connect lock for the whole handshake, and
+  the post-power-off teardown serialises on the same lock — so a command the
+  user had just pressed waited out a measured 16.4 s, all of it *after* the
+  power-off itself had already succeeded at the cloud. The teardown is now
+  handed to the event loop when a connect is in flight: it still runs to
+  completion, just not on the command's critical path. (`asyncio.wait_for` is
+  deliberately not used — it would cancel the teardown, possibly while it
+  holds the lock, which is the exact hazard that lock exists to prevent.)
+
+### Removed
+
+- **`ART_API_TIMEOUT`.** The performance lane claimed `check_status_only`
+  burns a guaranteed 4 s timeout on every poll while the TV is on an HDMI
+  input, and the over-engineering lane wanted the unused constant deleted;
+  v3.4.0 deferred the conflict pending measurement. Measured in exactly that
+  state — powered, `art_mode_status: off`, WebSocket connected — a full
+  refresh took 0.39 s. There is no 4 s burn, so the constant has no job.
+
+### Not changed, deliberately
+
+- **WebSocket connect backoff stays at a 60 s cap.** A longer, pairing-specific
+  backoff would cut the ~31%-of-wall-clock spent retrying while an unpaired TV
+  is on, but the retry is also what surfaces the on-screen pairing prompt, so
+  backing off harder optimises the broken state at the cost of escaping it.
+  The waste is asynchronous and bounded to the hours that TV is actually on;
+  the part a person could feel was the command latency, fixed above.
+- **The two `start_listening()` handshakes are still serial.** The review
+  suggested gathering them; measured, that saves the 1.2 s remote leg out of
+  16.4 s and carries a double-prompt risk on real hardware. Not worth it.
+
 ## [3.4.0] - 2026-08-23
 
 Resolves the 2026-08-22 three-lane end-to-end review: all 17 correctness
