@@ -64,7 +64,7 @@ class FrameTVSourceSelect(FrameTVEntity, SelectEntity):
     @property
     def options(self) -> list[str]:
         """Return the selectable sources."""
-        return self.coordinator.source_names
+        return self.coordinator.source_list
 
     @property
     def current_option(self) -> str | None:

@@ -48,6 +48,20 @@ class BackoffConfig:
             raise ValueError("max_retries must be non-negative")
 
 
+def _compute_delay(cfg: BackoffConfig, exponent: int) -> float:
+    """Exponential delay with jitter, capped at `cfg.max_delay`.
+
+    `exponent` is 0 for the first delay. Shared by `ExponentialBackoff` (which
+    counts consecutive failures) and `retry_async` (which counts attempts), so
+    the two cannot drift apart.
+    """
+    delay = min(cfg.initial_delay * (cfg.multiplier**exponent), cfg.max_delay)
+    if cfg.jitter_factor > 0:
+        jitter_range = delay * cfg.jitter_factor
+        delay = max(0.1, delay + random.uniform(-jitter_range, jitter_range))
+    return delay
+
+
 class ExponentialBackoff:
     """Manages exponential backoff state with jitter.
 
@@ -132,19 +146,8 @@ class ExponentialBackoff:
         self._total_failures += 1
         self._last_failure_time = time.monotonic()
 
-        # Calculate base delay: initial * (multiplier ^ (failures - 1))
         # First failure = initial_delay, second = initial * multiplier, etc.
-        exponent = self._consecutive_failures - 1
-        base_delay = self.config.initial_delay * (self.config.multiplier**exponent)
-
-        # Apply maximum cap
-        delay = min(base_delay, self.config.max_delay)
-
-        # Apply jitter: add/subtract random fraction of delay
-        if self.config.jitter_factor > 0:
-            jitter_range = delay * self.config.jitter_factor
-            jitter = random.uniform(-jitter_range, jitter_range)
-            delay = max(0.1, delay + jitter)  # Minimum 100ms
+        delay = _compute_delay(self.config, self._consecutive_failures - 1)
 
         self._skip_until = time.monotonic() + delay
 
@@ -238,16 +241,7 @@ async def retry_async(
                 # No more retries
                 break
 
-            # Calculate delay for this attempt
-            exponent = attempt
-            base_delay = cfg.initial_delay * (cfg.multiplier**exponent)
-            delay = min(base_delay, cfg.max_delay)
-
-            # Apply jitter
-            if cfg.jitter_factor > 0:
-                jitter_range = delay * cfg.jitter_factor
-                jitter = random.uniform(-jitter_range, jitter_range)
-                delay = max(0.1, delay + jitter)
+            delay = _compute_delay(cfg, attempt)
 
             if retry_delay is not None:
                 delay = retry_delay(err, delay)

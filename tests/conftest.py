@@ -22,7 +22,6 @@ from unittest.mock import AsyncMock, MagicMock
 # <config>/custom_components/ in a real install.
 sys.path.insert(0, str(Path(__file__).parent.parent / "custom_components"))
 
-import pytest
 
 # ---------------------------------------------------------------------------
 # This repo ships no root-level `homeassistant.*` mock shim — tests run

@@ -54,7 +54,7 @@ from .const import (
     TRIGGER_ART_MODE_ON, TRIGGER_ART_MODE_OFF, TRIGGER_ARTWORK_CHANGED,
     TRIGGER_TV_TURNED_ON, TRIGGER_TV_TURNED_OFF,
     BACKOFF_INITIAL_DELAY, BACKOFF_MAX_DELAY, BACKOFF_MULTIPLIER, BACKOFF_JITTER,
-    ST_MAX_RETRIES, ST_MIN_STATUS_INTERVAL, CONNECTION_STALE_THRESHOLD,
+    ST_MAX_RETRIES, ST_MIN_STATUS_INTERVAL,
     ST_HEALTH_CACHE_TTL, MAC_DISCOVERY_RETRY_INTERVAL, MAC_DISCOVERY_TIMEOUT,
     ST_EVIDENCE_MAX_AGE, ST_POWER_REPORT_MAX_AGE, ST_DARK_POWER_THRESHOLD_W,
     FORCED_HEALTH_MIN_INTERVAL, FORCED_HEALTH_MIN_POLLS,
@@ -105,7 +105,6 @@ class _PollEvidence:
 
     state: TVState | None = None
     established: bool = False
-    health: bool | None = None
     offline: bool = False
     cloud_contact: bool = False
 
@@ -186,7 +185,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 port=self._port,
                 token_file=self._token_file,
                 name="HomeAssistant",
-                stale_threshold=CONNECTION_STALE_THRESHOLD,
             ),
             on_art_event=self._on_art_event,
             on_connection_change=self._on_connection_change,
@@ -224,7 +222,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Additional state
         self._art_brightness: int | None = None
-        self._motion_detected = False
         self._motion_sensitivity: str | None = None
         self._ambient_brightness: int | None = None
         self._volume_level: int | None = None
@@ -426,10 +423,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return list(self._default_source_list.keys())
 
     @property
-    def source_names(self) -> list[str]:
-        return self.source_list
-
-    @property
     def current_source(self) -> str | None:
         if self.art_mode_status == ArtModeStatus.ON:
             return "Art Mode"
@@ -442,10 +435,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     @property
     def art_brightness(self) -> int | None:
         return self._art_brightness
-
-    @property
-    def motion_detected(self) -> bool:
-        return self._motion_detected
 
     @property
     def motion_sensitivity(self) -> str | None:
@@ -1224,7 +1213,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # is stale and must be ignored. `None` means UNKNOWN, not offline —
         # the status read still happens (C#6).
         health = await self._st_client.async_is_online()
-        poll.health = health
         if health is True:
             # Only a cloud that can see the device counts as a working
             # evidence source; OFFLINE means the cloud has nothing either.

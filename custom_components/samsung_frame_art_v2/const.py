@@ -58,14 +58,16 @@ DEFAULT_UPDATE_INTERVAL = 30
 
 # Connection and API constants
 REST_API_PORT = 8001
-CONNECTION_TIMEOUT = 1.5
 REST_API_TIMEOUT = 1.0
-SMARTTHINGS_TIMEOUT = 10
+# Unused today. NOT swept with the rest of the dead constants (2026-08-23):
+# the performance lane wants `check_status_only` wired up to it, because that
+# probe currently burns a guaranteed 4s default timeout on every poll while
+# the TV is on an HDMI input. Deleting it now would quietly foreclose that
+# option, and wiring it up now would be an unmeasured performance change —
+# so it waits for the measurement in Phase 5, which then either uses it or
+# deletes it.
 ART_API_TIMEOUT = 2.0
 
-# Error handling constants (legacy - kept for backwards compatibility)
-ART_API_MAX_ERRORS = 3
-ART_API_BACKOFF_SECONDS = 60
 MAX_CONNECTION_FAILURES = 3
 
 # Exponential backoff configuration (v3.0+)
@@ -91,12 +93,6 @@ MAC_DISCOVERY_TIMEOUT = 10.0
 # State machine timeouts
 POWER_TRANSITION_TIMEOUT = 45.0
 ART_MODE_TRANSITION_TIMEOUT = 10.0
-
-# Connection health monitoring
-# Frame TVs in art mode standby may not send WebSocket events for extended periods
-# 30 minutes is more appropriate than 5 minutes to avoid unnecessary reconnects
-CONNECTION_STALE_THRESHOLD = 1800  # 30 minutes - reconnect if no successful update
-CONNECTION_HEALTH_CHECK_INTERVAL = 300  # 5 minutes - check connection health
 
 # Polling intervals
 OFF_UPDATE_INTERVAL = 60
@@ -140,9 +136,6 @@ WS_PAIRING_ISSUE_THRESHOLD = 3
 # a Frame in art standby answers slowly.
 CONFIG_FLOW_REST_TIMEOUT = 5.0
 
-# Cache settings
-ST_SOURCE_CACHE_TTL = 300  # 5 minutes
-
 # Command debouncing
 COMMAND_DEBOUNCE_SECONDS = 0.5
 
@@ -150,9 +143,6 @@ COMMAND_DEBOUNCE_SECONDS = 0.5
 DEFAULT_SLIDESHOW_DURATION = 15
 DEFAULT_SLIDESHOW_SHUFFLE = True
 DEFAULT_SLIDESHOW_CATEGORY = 2  # my pictures
-
-# SmartThings API
-SMARTTHINGS_API_URL = "https://api.smartthings.com/v1"
 
 # Default source list - Art Mode is treated as a source
 DEFAULT_SOURCE_LIST = {
@@ -163,9 +153,6 @@ DEFAULT_SOURCE_LIST = {
     "HDMI 3": "KEY_HDMI3",
     "HDMI 4": "KEY_HDMI4",
 }
-
-# Source key mapping
-SOURCE_KEYS = {v: k for k, v in DEFAULT_SOURCE_LIST.items()}
 
 # SmartThings source mapping (ST source ID -> display name)
 # Older Frame TVs may use different formats for HDMI sources

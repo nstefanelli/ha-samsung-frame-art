@@ -92,7 +92,6 @@ class TestAuthFallThrough:
         )
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = True
-        coordinator._ws_manager.is_stale = False
         coordinator._ws_manager.disconnect = AsyncMock()
         coordinator._art_api = None
         coordinator._async_discover_mac = AsyncMock()
@@ -1058,3 +1057,83 @@ class TestRateLimiterFirstCall:
         await limiter.acquire()
 
         assert limiter.time_until_allowed > 86_000.0
+
+
+class TestBackoffDelayMaths:
+    """Characterisation tests for the delay curve shared by both callers.
+
+    `ExponentialBackoff.record_failure` and `retry_async` carried verbatim
+    copies of the same exponent/cap/jitter arithmetic, which the 2026-08-23
+    sweep collapsed into `_compute_delay`. Nothing pinned the numbers before
+    that, so these tests exist to make the refactor falsifiable: with jitter
+    disabled the curve is exact, and both callers must sit on it.
+    """
+
+    @staticmethod
+    def _cfg(**kw):
+        from samsung_frame_art_v2.core.retry import BackoffConfig
+
+        return BackoffConfig(
+            **{
+                "initial_delay": 2.0,
+                "multiplier": 3.0,
+                "max_delay": 100.0,
+                "jitter_factor": 0.0,
+                **kw,
+            }
+        )
+
+    def test_curve_is_initial_times_multiplier_to_the_exponent(self) -> None:
+        from samsung_frame_art_v2.core.retry import _compute_delay
+
+        cfg = self._cfg()
+        assert _compute_delay(cfg, 0) == 2.0
+        assert _compute_delay(cfg, 1) == 6.0
+        assert _compute_delay(cfg, 2) == 18.0
+
+    def test_curve_is_capped_at_max_delay(self) -> None:
+        from samsung_frame_art_v2.core.retry import _compute_delay
+
+        assert _compute_delay(self._cfg(), 10) == 100.0
+
+    def test_jitter_stays_inside_its_band_and_above_the_floor(self) -> None:
+        from samsung_frame_art_v2.core.retry import _compute_delay
+
+        cfg = self._cfg(jitter_factor=0.25)
+        for _ in range(200):
+            assert 1.5 <= _compute_delay(cfg, 0) <= 2.5
+        tiny = self._cfg(initial_delay=0.01, jitter_factor=1.0)
+        for _ in range(200):
+            assert _compute_delay(tiny, 0) >= 0.1
+
+    def test_record_failure_counts_from_the_first_failure(self) -> None:
+        """Failure 1 must be `initial_delay`, not `initial * multiplier`."""
+        from samsung_frame_art_v2.core.retry import ExponentialBackoff
+
+        backoff = ExponentialBackoff(self._cfg())
+
+        assert backoff.record_failure() == 2.0
+        assert backoff.record_failure() == 6.0
+        assert backoff.record_failure() == 18.0
+
+    @pytest.mark.asyncio
+    async def test_retry_async_sits_on_the_same_curve(self) -> None:
+        """The first *retry* also waits `initial_delay`, not one step in."""
+        from samsung_frame_art_v2.core.retry import retry_async
+
+        delays: list[float] = []
+
+        async def always_fails():
+            raise OSError("nope")
+
+        with pytest.raises(OSError):
+            await retry_async(
+                always_fails,
+                config=self._cfg(
+                    initial_delay=0.001, multiplier=3.0, max_retries=3
+                ),
+                retry_exceptions=(OSError,),
+                on_retry=lambda attempt, err, delay: delays.append(delay),
+            )
+
+        assert delays == pytest.approx([0.001, 0.003, 0.009], rel=1e-6)

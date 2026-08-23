@@ -185,7 +185,7 @@ class FrameTVMediaPlayer(FrameTVEntity, MediaPlayerEntity):
     @property
     def source_list(self) -> list[str]:
         """Return the list of selectable sources."""
-        return self.coordinator.source_names
+        return self.coordinator.source_list
 
     @property
     def volume_level(self) -> float | None:

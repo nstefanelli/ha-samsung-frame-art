@@ -472,7 +472,6 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
 
         if isinstance(file, str):
             pth = Path(file)
-            file_name = pth.stem
             file_type = pth.suffix[1:]
             
             # Check if the string is a URL for a remote image file
@@ -486,7 +485,12 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
                 chunker = _stream_chunker
             else:
                 # It must be a file path
-                file_size = pth.stat().st_size
+                # Local patch (2026-08-23): off the event loop. The
+                # 2026-08-04 offload patch three lines above missed this one,
+                # and a stat on a hung network mount blocks all of Home
+                # Assistant. Latent today (every production caller passes
+                # bytes) but `upload(file: str)` is public API.
+                file_size = (await asyncio.to_thread(pth.stat)).st_size
                 chunker = _file_chunker
         else:
             # Received the raw bytes for an image. `file_type` must be passed if it is not `.png`
@@ -548,18 +552,14 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
         return data["content_id"] if data else None
 
     async def delete(self, content_id):
-        return await self.delete_list([content_id])
-
-    async def delete_list(self, content_ids):
         # Local patch (2026-08-23, C3): verify the TV answered. This used to
         # discard the reply, and `wait_for_response` turns a no-reply into a
         # silent None after its internal 2s timeout — so a delete of an
         # already-purged content_id, or one to a panel replying slower than
         # 2s (routine in art standby), was reported as a success.
-        content_id_list = [{"content_id": item} for item in content_ids]
         data = await self._send_art_request(
             {   "request": "delete_image_list",
-                "content_id_list": content_id_list
+                "content_id_list": [{"content_id": content_id}]
             }
         )
         if not data:
@@ -567,7 +567,7 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
         return data
 
     async def select_image(self, content_id, category=None, show=True):
-        # Local patch (2026-08-23, C3): see delete_list above.
+        # Local patch (2026-08-23, C3): see delete() above.
         data = await self._send_art_request(
             {
                 "request": "select_image",
@@ -621,7 +621,7 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
                       }
         if portrait_matte:
             art_request["portrait_matte_id"] = portrait_matte
-        # Local patch (2026-08-23, C3): see delete_list above. A TV that
+        # Local patch (2026-08-23, C3): see delete() above. A TV that
         # silently ignores an unsupported matte for the image size used to
         # report success.
         data = await self._send_art_request(art_request)

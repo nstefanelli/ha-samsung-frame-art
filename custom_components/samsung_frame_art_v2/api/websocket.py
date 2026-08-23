@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from dataclasses import dataclass
 from typing import Callable, Any
 
@@ -60,8 +59,6 @@ class WebSocketConfig:
         token_file: Path to token file for authentication
         name: Client name shown on TV
         connect_timeout: Connection timeout in seconds
-        stale_threshold: Seconds without activity before reconnecting
-                        (30 minutes is appropriate for Frame TVs in art mode)
     """
 
     host: str
@@ -71,7 +68,6 @@ class WebSocketConfig:
     # Frame TVs in art-mode standby can take >5s to answer the Samsung-level
     # handshake (observed 2026-07-05); keep this comfortably above that.
     connect_timeout: float = 15.0
-    stale_threshold: float = 1800.0  # 30 minutes for Frame TVs
 
 
 class WebSocketManager:
@@ -137,8 +133,6 @@ class WebSocketManager:
 
         # State tracking
         self._is_connected = False
-        self._last_activity: float = 0
-        self._connect_time: float = 0
         # Consecutive handshake rejections; reset by a successful connect.
         self._pairing_failure_streak = 0
 
@@ -173,39 +167,6 @@ class WebSocketManager:
     def pairing_failure_streak(self) -> int:
         """Consecutive `ms.channel.timeOut`/unauthorized handshake refusals."""
         return self._pairing_failure_streak
-
-    @property
-    def is_stale(self) -> bool:
-        """Check if connection appears stale (no recent activity).
-
-        Frame TVs in art mode standby may not send events for long
-        periods, so we use a 30-minute threshold by default.
-        """
-        if not self._is_connected:
-            return False
-        return (time.monotonic() - self._last_activity) > self._config.stale_threshold
-
-    @property
-    def connection_age(self) -> float:
-        """Seconds since connection was established."""
-        if not self._is_connected or self._connect_time == 0:
-            return 0
-        return time.monotonic() - self._connect_time
-
-    @property
-    def seconds_since_activity(self) -> float:
-        """Seconds since last activity."""
-        if self._last_activity == 0:
-            return 0
-        return time.monotonic() - self._last_activity
-
-    def mark_activity(self) -> None:
-        """Mark recent WebSocket activity.
-
-        Call this when any successful operation occurs to
-        prevent stale connection detection.
-        """
-        self._last_activity = time.monotonic()
 
     async def connect(self) -> bool:
         """Serialize connection creation and reuse an established session."""
@@ -308,8 +269,6 @@ class WebSocketManager:
             ):
                 raise ConnectionError("WebSocket recv loop ended during setup")
 
-            self._connect_time = time.monotonic()
-            self._last_activity = time.monotonic()
             self._backoff.record_success()
             # The TV accepted us, so whatever pairing problem there was is
             # over; the coordinator clears the Repairs issue off the
@@ -555,7 +514,6 @@ class WebSocketManager:
             _LOGGER.error("Error trying to %s: %s", what, err)
             return False
 
-        self.mark_activity()
         _LOGGER.debug("Sent command (%s)", what)
         return True
 
@@ -646,7 +604,6 @@ class WebSocketManager:
         the old call_soon_threadsafe + async_create_task detour only delayed
         every art event by two loop iterations. Call the callback directly.
         """
-        self.mark_activity()
         _LOGGER.debug("Art event received: %s, data: %s", event, data)
 
         if not self._on_art_event:
@@ -662,10 +619,6 @@ class WebSocketManager:
             "host": self._config.host,
             "port": self._config.port,
             "is_connected": self._is_connected,
-            "connection_age_seconds": round(self.connection_age, 0),
-            "seconds_since_activity": round(self.seconds_since_activity, 0),
-            "is_stale": self.is_stale,
-            "stale_threshold": self._config.stale_threshold,
             "backoff_active": self._backoff.is_in_backoff,
             "backoff_remaining": round(self._backoff.remaining_backoff, 1),
             "consecutive_failures": self._backoff.failure_count,

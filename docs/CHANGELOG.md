@@ -165,6 +165,62 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   up to 10s. Same bug class already root-caused for
   `_last_mac_discovery_attempt`. The sentinel is now `None`.
 
+### Removed — over-engineering sweep, part 2
+
+Part 1 landed 2026-08-22 (−498 lines). Part 2 finishes the list, minus two
+items deliberately kept and one deliberately deferred. Net −78 lines of
+production code; every deletion is dead code, and the 430-test suite pins
+what survives.
+
+- **The WebSocket activity/staleness tracker** — `is_stale`,
+  `connection_age`, `seconds_since_activity`, `mark_activity`,
+  `_last_activity`, `_connect_time`, the `stale_threshold` config field and
+  `CONNECTION_STALE_THRESHOLD`. Nothing reads any of it: the staleness-driven
+  reconnect was removed in v3.2.1, and the tracker survived only to feed four
+  diagnostics keys. **Those four keys are gone from diagnostics** —
+  `connection_age_seconds`, `seconds_since_activity`, `is_stale` and
+  `stale_threshold`.
+- `coordinator.motion_detected` (a field initialised False and never written
+  or read again — the motion sensor derives from `motion_sensitivity`),
+  `coordinator.source_names` (a bare alias of `source_list`, its two callers
+  retargeted), and `_PollEvidence.health` (write-only; every decision uses the
+  local `health` / `effective_health`).
+- Dead constants: `CONNECTION_TIMEOUT`, `SMARTTHINGS_TIMEOUT`,
+  `ART_API_MAX_ERRORS`, `ART_API_BACKOFF_SECONDS`,
+  `CONNECTION_HEALTH_CHECK_INTERVAL`, `ST_SOURCE_CACHE_TTL`, `SOURCE_KEYS`,
+  and `SMARTTHINGS_API_URL` (`api/smartthings.py` defines its own).
+- The duplicated delay arithmetic in `core/retry.py` — `record_failure` and
+  `retry_async` carried verbatim copies of the same exponent/cap/jitter
+  maths, now one `_compute_delay()`. **Nothing pinned those numbers before**,
+  so the refactor came with characterisation tests: the curve with jitter
+  disabled, the cap, the jitter band and floor, and both callers sitting on
+  the same curve.
+- The vendored `delete()` → `delete_list()` indirection, one caller each.
+
+**Kept on purpose.** `WebSocketManager.reconnect()` is dead in production but
+has three test callers, including the deadlock and serialisation cases that
+encode the 2026-07-05 session-slot-exhaustion incident — ~15 lines against
+concurrency regression coverage is a bad trade. The `TVState` /
+`TVPowerState` merge is also declined for now: a cross-cutting rename through
+every state comparison in the coordinator, for ~15 net lines, in the same
+subsystem the power-truth work is still settling.
+
+**Deferred on purpose.** `ART_API_TIMEOUT` is unused and stays anyway. The
+performance lane wants `check_status_only` wired up to it — that probe
+currently burns a guaranteed 4s default timeout on every poll while the TV is
+on an HDMI input — so deleting it would quietly foreclose that option, while
+wiring it up now would be an unmeasured performance change. It waits for the
+measurement, which then either uses it or deletes it. The reason is recorded
+next to the constant.
+
+### Fixed — while sweeping
+
+- **`upload()`'s file-path branch called `pth.stat()` on the event loop.** The
+  2026-08-04 offload patch three lines above missed it, and a stat on a hung
+  network mount blocks all of Home Assistant. Latent today — every production
+  caller passes bytes — but `upload(file: str)` is public API and matters once
+  this repo is public.
+
 ### Changed
 
 - Diagnostics gained `art_panel_confirmed`, `art_confirmed_at` and

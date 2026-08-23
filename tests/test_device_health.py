@@ -14,7 +14,6 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from samsung_frame_art_v2.const import TVState
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
-from samsung_frame_art_v2.core.state_machine import StateEvent
 
 from .conftest import build_coordinator, build_entry, build_hass
 

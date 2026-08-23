@@ -453,7 +453,6 @@ class TestVendoredConnectionHardening:
 
     def test_token_file_written_atomically_with_safe_perms(self, tmp_path) -> None:
         from samsung_frame_art_v2.samsungtvws.async_connection import (
-            _read_token_file,
             _write_token_file,
         )
 
