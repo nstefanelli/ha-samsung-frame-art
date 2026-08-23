@@ -39,6 +39,7 @@ from .const import (
     CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_SMARTTHINGS_DEVICE_ID,
     DEFAULT_PORT, DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST,
     ST_SOURCE_MAP, ArtModeStatus, TVState,
+    ART_CONFIRMATION_MAX_AGE,
     ATTR_ARTWORK_LIST, ATTR_CURRENT_ARTWORK, ATTR_ART_MODE_STATUS,
     ATTR_TV_STATE, ATTR_SLIDESHOW_STATUS,
     ATTR_LOCAL_DATA_STALE, ATTR_PENDING_COMMAND, ATTR_PANEL_STATE,
@@ -92,13 +93,17 @@ class _PollEvidence:
 
     `state` is populated only for evidence that survived every freshness and
     health gate, i.e. evidence that was actually dispatched to the state
-    machine. `cloud_contact` records that SmartThings answered at all — the
-    difference between "we could not read the TV" and "we could not reach the
-    cloud", which is what separates a describable state from `UpdateFailed`
-    (D3).
+    machine. `established` is the narrower claim that the dispatch actually
+    *decided* the reported state — an event the table ignored, or an
+    ambiguous document merely held against an existing state, is dispatched
+    but establishes nothing (C1). `cloud_contact` records that SmartThings
+    answered at all — the difference between "we could not read the TV" and
+    "we could not reach the cloud", which is what separates a describable
+    state from `UpdateFailed` (D3).
     """
 
     state: TVState | None = None
+    established: bool = False
     health: bool | None = None
     offline: bool = False
     cloud_contact: bool = False
@@ -255,6 +260,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Where the currently reported power state came from (D2 attribute)
         self._power_truth_source: str = POWER_SOURCE_CACHED
+        # When the panel was last POSITIVELY observed to be lit and showing
+        # art. Distinct from the state machine's ART_MODE, which is a memory
+        # that survives the panel going dark (C1).
+        self._art_confirmed_at: float | None = None
 
         # Command debouncing (lock serializes the check-sleep-set sequence;
         # unlocked concurrent callers would all pass together)
@@ -331,6 +340,34 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     def power_source_of_truth(self) -> str:
         """Which source last established the reported power state."""
         return self._power_truth_source
+
+    @property
+    def art_panel_confirmed(self) -> bool:
+        """Is this panel confirmed lit and showing art *right now*?
+
+        `art_mode_status == ON` is the state machine's memory: on a model
+        that cannot separate art from dark (the LS03B reports no
+        `powerConsumption` and its `tvChannelName` has been blank since
+        2025-12-29) it survives the panel going dark, because every
+        subsequent `switch=off` is ambiguous and can only be held. This
+        property is the narrower question a wake-capable command has to ask,
+        and only a positive sighting can answer it: entering art over the
+        WebSocket, an art-API read, or a fresh `tvChannelName=art` document.
+        Any later observation that does not see a lit art panel revokes it.
+        """
+        if self.tv_state != TVState.ART_MODE:
+            return False
+        if self._art_confirmed_at is None:
+            return False
+        return time.time() - self._art_confirmed_at <= ART_CONFIRMATION_MAX_AGE
+
+    def _note_art_confirmed(self) -> None:
+        """Record a positive sighting of a lit art panel."""
+        self._art_confirmed_at = time.time()
+
+    def _revoke_art_confirmation(self) -> None:
+        """Forget an earlier sighting: this observation did not see art."""
+        self._art_confirmed_at = None
 
     @property
     def pending_command(self) -> str | None:
@@ -512,6 +549,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     if self._art_api:
                         self._art_api.reset_backoff()
                     self._power_truth_source = POWER_SOURCE_WEBSOCKET
+                    self._note_art_confirmed()
                     self._fire_trigger_event(TRIGGER_ART_MODE_ON)
             elif status == "off":
                 self._state_machine.process_event(StateEvent.WS_ART_MODE_OFF)
@@ -520,6 +558,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     and self._state_machine.state == TVPowerState.ON
                 ):
                     self._power_truth_source = POWER_SOURCE_WEBSOCKET
+                    self._revoke_art_confirmation()
                     self._fire_trigger_event(TRIGGER_ART_MODE_OFF)
             # Sync the trigger baseline: without this the next poll's
             # _check_and_fire_triggers re-derives the same transition and
@@ -639,10 +678,37 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         age = time.time() - evidence.observed_at
         return -300.0 <= age <= _ST_POWER_EDGE_MAX_AGE
 
+    def _is_ordered_after_command(
+        self, evidence: _SmartThingsPowerEvidence
+    ) -> bool:
+        """May this evidence resolve the transition now in flight? (C2)
+
+        The confirm/escape rows — `(POWERING_ON, ST_SWITCH_OFF) -> OFF` and
+        `(POWERING_OFF, ST_SWITCH_ON) -> ON` — are non-edge dispatches:
+        during POWERING_ON the reported state is still the previous stable
+        OFF, so an OFF-classified document is "OFF vs OFF" and used to sail
+        through every freshness check. The post-command refresh lands ~1-2s
+        after the cloud command, inside SmartThings' shadow-propagation lag,
+        and can be served the identical pre-command document — which then
+        resolves the transition straight back to where it started.
+
+        A transition entered by any route other than a dispatched event has
+        no command instant to order against; leave those alone.
+        """
+        started_at = self._state_machine.transition_started_at
+        if started_at is None:
+            return True
+        if evidence.observed_at is None:
+            return False
+        return evidence.observed_at > started_at
+
     def _accepts_power_edge(
         self, evidence: _SmartThingsPowerEvidence, *, power_edge: bool
     ) -> bool:
         """Decide whether a power-class change may be applied (C#4).
+
+        While a transition is in flight the ordering rule below applies to
+        ALL evidence, edge or not (C2).
 
         From UNKNOWN there is nothing to order against: the first observation
         is a BASELINE, not an edge, so its age is irrelevant (a TV that has
@@ -651,6 +717,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         claim still needs *a* timestamp — untimestamped data, i.e.
         runtime_data, may never create a powered state (S#1).
         """
+        if self._state_machine.is_transitioning:
+            return self._is_ordered_after_command(evidence)
         if not power_edge:
             return True
         if self.tv_state == TVState.UNKNOWN:
@@ -835,7 +903,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         fresh_art = poll.state == TVState.ART_MODE
 
         if poll.state is not None:
-            self._power_truth_source = POWER_SOURCE_SMARTTHINGS
+            if poll.established:
+                self._power_truth_source = POWER_SOURCE_SMARTTHINGS
             self._note_evidence_recovered()
 
         raw_state = self._state_machine.state
@@ -1017,6 +1086,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Update state from art mode status
         if art_data.art_mode_status == "on":
+            # A live art read is the strongest sighting there is: the panel
+            # answered over its own art socket.
+            self._note_art_confirmed()
             if self._state_machine.process_event(StateEvent.POLL_ART_MODE):
                 self._power_truth_source = POWER_SOURCE_WEBSOCKET
             # If we just discovered art mode via status check,
@@ -1029,6 +1101,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         ):
             # art_mode=off alone is ambiguous. Combine it with fresh
             # SmartThings-on truth, or explicit exit-art intent.
+            self._revoke_art_confirmation()
             if self._state_machine.process_event(StateEvent.POLL_ON):
                 self._power_truth_source = POWER_SOURCE_WEBSOCKET
         return False
@@ -1205,7 +1278,22 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         poll.state = evidence.state
         self._remember_st_power_evidence(evidence)
+        before = self._state_machine.state
         self._state_machine.process_event(evidence.event)
+        # Provenance names what ESTABLISHED the reported state (C1). Two
+        # dispatches decide nothing and must not claim to: an event the
+        # table has no row for (e.g. `switch=on` arriving while the machine
+        # sits in ART_MODE — powered->powered, so not even an edge), and an
+        # ambiguous `switch=off` held against a remembered ART_MODE, which
+        # is equally consistent with a lit art panel and a dark one.
+        poll.established = self._state_machine.state != before or (
+            evidence.state is not TVState.STANDBY
+            and self.tv_state == evidence.state
+        )
+        if evidence.state is TVState.ART_MODE:
+            self._note_art_confirmed()
+        else:
+            self._revoke_art_confirmation()
         return poll
 
     def _note_evidence_recovered(self) -> None:
@@ -1614,13 +1702,18 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # A remembered ART_MODE is not licence to dispatch exit-art-mode. On
         # `switch=off` the LS03B cannot separate art from dark (no
         # powerConsumption, tvChannelName stale), so the machine can sit in
-        # ART_MODE while the panel is physically dark — with the power truth
-        # marked `cached`. Sending set_input_source there aims an
-        # exit-art-mode command at a dark TV instead of powering it on.
-        if (
-            self.art_mode_status == ArtModeStatus.ON
-            and self._power_truth_source != POWER_SOURCE_CACHED
-        ):
+        # ART_MODE while the panel is physically dark — and sending
+        # set_input_source there aims an exit-art-mode command at a dark TV
+        # instead of powering it on.
+        #
+        # v3.3.1 gated this on `_power_truth_source != cached`, which is the
+        # wrong signal: that field is bookkeeping written by nine sites
+        # across four unrelated concerns, and a single `switch=on` document
+        # observed while the machine is stuck in ART_MODE re-armed the very
+        # defect the guard shipped to fix (C1). Ask the panel-state question
+        # directly instead. An unconfirmed panel simply falls through to the
+        # real power-on below, which reaches a lit art panel just as well.
+        if self.art_panel_confirmed:
             # Exit art mode
             if self._st_client and st_online is not False and self._st_input_source:
                 st_ok = False
@@ -2182,4 +2275,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             "unreadable_polls": self._unreadable_polls,
             "no_evidence_polls": self._no_evidence_polls,
             "last_st_power_timestamp": self._last_st_power_timestamp,
+            # The signal `async_power_on` actually gates on (C1). The
+            # v3.3.1 investigation ran on `power_source_of_truth` being
+            # visible here; the guard's real input needs to be too.
+            "art_panel_confirmed": self.art_panel_confirmed,
+            "art_confirmed_at": self._art_confirmed_at,
+            "transition_started_at": self._state_machine.transition_started_at,
         }

@@ -6,6 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`power_source_of_truth` was stamped `smartthings` for evidence the state
+  machine ignored or merely held on (C1).** The property's contract is
+  "which source last established the reported power state", but any accepted
+  poll relabelled it, including two that decide nothing: an ambiguous
+  `switch=off` held against a remembered `ART_MODE`
+  (`(ART_MODE, ST_SWITCH_OFF_AMBIGUOUS) -> ART_MODE` — a document equally
+  consistent with a lit art panel and a dark one), and a `switch=on` seen
+  while the machine sits in `ART_MODE`, for which the transition table has no
+  row at all. The latter is not even a power-class edge (powered -> powered),
+  so it bypassed every freshness gate. Provenance is now stamped only when
+  the dispatch actually changed the state, or when non-ambiguous evidence
+  matches the state being reported.
+
+- **`turn_on` no longer gates the exit-art-mode branch on a bookkeeping
+  label.** The v3.3.1 guard asked "is the power truth something other than
+  `cached`?", using a field written by nine sites across four unrelated
+  concerns as a proxy for "is this panel a confirmed lit art panel?". One
+  ignored `switch=on` poll flipped that label and re-armed exactly the defect
+  v3.3.1 shipped to fix. The guard now asks the panel question directly, via
+  a new `art_panel_confirmed` property backed by a positive-sighting
+  timestamp: entering art over the WebSocket, an art-API read, or a fresh
+  `tvChannelName=art` document set it, and any later observation that does
+  not see a lit art panel revokes it. An unconfirmed panel falls through to
+  the real power-on, which reaches a genuinely lit art panel just as well —
+  the failure mode is now a slightly blunter command, not a command aimed at
+  a dark TV.
+
+- **Pre-command SmartThings documents could resolve a transition they
+  predate (C2).** `_accepts_power_edge()` returned True unconditionally when
+  evidence did not change the powered/unpowered class — but the confirm and
+  escape rows `(POWERING_ON, ST_SWITCH_OFF) -> OFF` and
+  `(POWERING_OFF, ST_SWITCH_ON) -> ON` are exactly non-edge dispatches:
+  during `POWERING_ON` the reported state is still the previous stable `OFF`,
+  so an OFF-classified document is "OFF vs OFF" and sailed through with no
+  freshness or ordering check at all. The immediate post-command refresh
+  lands ~1-2s after the cloud command, inside SmartThings' shadow-propagation
+  lag, and can be served the identical pre-command document — snapping
+  `POWERING_ON` straight back to `OFF` before the authoritative REST check
+  ever ran. The state machine now records the wall-clock instant a transition
+  begins, and while transitional **all** evidence must carry an `observed_at`
+  newer than that instant.
+
+### Changed
+
+- Diagnostics gained `art_panel_confirmed`, `art_confirmed_at` and
+  `transition_started_at`. The v3.3.1 field investigation depended on
+  `power_source_of_truth` being visible in diagnostics; the signals the guard
+  and the ordering gate actually run on need to be visible too.
+
+- `test_power_on_from_cached_art_sends_real_power_on` and
+  `test_power_on_from_confirmed_art_still_exits_art_mode` are replaced. Both
+  hand-set `_power_truth_source` and so pinned the v3.3.1 proxy rather than
+  the property it stood for — neither could fail on C1's arming path. Their
+  replacements reach the same states by running real poll sequences.
+
 ## [3.3.1] - 2026-08-22
 
 ### Fixed

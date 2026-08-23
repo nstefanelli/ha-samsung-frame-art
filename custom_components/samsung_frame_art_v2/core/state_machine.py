@@ -227,6 +227,12 @@ class TVStateMachine:
         self._state = TVPowerState.UNKNOWN
         self._previous_stable_state = TVPowerState.UNKNOWN
         self._transition_start: float = 0
+        # Wall-clock companion to `_transition_start`. The monotonic clock
+        # cannot be compared against SmartThings capability timestamps, and
+        # ordering evidence against the moment a command was issued is what
+        # keeps a pre-command document from resolving the transition it
+        # predates (C2).
+        self._transition_started_at: float | None = None
         self._on_state_change = on_state_change
         self._history: list[StateHistoryEntry] = []
         self._transitions = self._build_transition_table()
@@ -240,6 +246,11 @@ class TVStateMachine:
     def is_transitioning(self) -> bool:
         """Check if in a transitional state."""
         return self._state.is_transitional
+
+    @property
+    def transition_started_at(self) -> float | None:
+        """Wall-clock time the current transition began, if any (C2)."""
+        return self._transition_started_at
 
     @property
     def previous_stable_state(self) -> TVPowerState:
@@ -277,6 +288,7 @@ class TVStateMachine:
         self._state = new_state
         if not new_state.is_transitional:
             self._transition_start = 0
+            self._transition_started_at = None
 
         # Record in history
         entry = StateHistoryEntry(
@@ -338,6 +350,7 @@ class TVStateMachine:
         # Track transition start time for timeout detection
         if new_state.is_transitional:
             self._transition_start = time.monotonic()
+            self._transition_started_at = time.time()
 
         self._set_state(new_state, event, source)
         return True
@@ -416,6 +429,9 @@ class TVStateMachine:
         # Arm the timeout clock when forcing INTO a transitional state;
         # leaving it at 0 disabled timeout recovery forever (C#16).
         self._transition_start = time.monotonic() if state.is_transitional else 0
+        self._transition_started_at = (
+            time.time() if state.is_transitional else None
+        )
 
         _LOGGER.info(
             "TV state forced: %s -> %s (source: %s)",

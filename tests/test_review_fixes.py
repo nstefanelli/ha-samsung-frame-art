@@ -10,6 +10,7 @@ ResponseError (D3), ArtModeAPI gating (D1).
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,7 +21,6 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from samsung_frame_art_v2.const import (
     ArtModeStatus,
-    POWER_SOURCE_WEBSOCKET,
     TVState,
 )
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
@@ -210,10 +210,10 @@ class TestArtModeExitCheck:
     async def test_failed_input_source_falls_through_to_key_power(self) -> None:
         coordinator = _build_coordinator()
         coordinator._state_machine.force_state(TVPowerState.ART_MODE, source="test")
-        # The exit-art-mode path requires a *confirmed* art panel: a merely
-        # remembered ART_MODE (power truth `cached`) means "art or dark" and
-        # now takes the real power-on branch instead.
-        coordinator._power_truth_source = POWER_SOURCE_WEBSOCKET
+        # The exit-art-mode path requires a panel POSITIVELY confirmed to be
+        # lit and showing art: a merely remembered ART_MODE means "art or
+        # dark" and now takes the real power-on branch instead.
+        coordinator._art_confirmed_at = time.time()
         coordinator._st_input_source = "HDMI3"
         coordinator._st_client.set_input_source = AsyncMock(return_value=False)
         coordinator._ws_manager = MagicMock()

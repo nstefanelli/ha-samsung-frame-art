@@ -114,6 +114,12 @@ ST_EVIDENCE_MAX_AGE = 120.0
 ST_POWER_REPORT_MAX_AGE = 1200.0
 # Watts below which a Frame is genuinely dark (art mode draws tens of watts).
 ST_DARK_POWER_THRESHOLD_W = 2.0
+# How long a POSITIVE art-panel sighting stays usable as "the panel is lit
+# right now" (C1). This is only a backstop: any subsequent observation that
+# fails to see a lit art panel revokes the confirmation immediately, so the
+# age limit matters solely when observations stop arriving at all. Two OFF
+# polls is the shortest window that cannot expire on a healthy TV.
+ART_CONFIRMATION_MAX_AGE = max(120.0, OFF_UPDATE_INTERVAL * 2)
 # Forced (cache- and backoff-bypassing) health re-reads are rate limited while
 # the coordinator is trying to escape UNKNOWN/STANDBY, so recovery does not
 # generate the load that prevents recovery (C#5).

@@ -21,9 +21,10 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from samsung_frame_art_v2.const import (
+    ART_CONFIRMATION_MAX_AGE,
     ArtModeStatus,
     POWER_SOURCE_CACHED,
-    POWER_SOURCE_WEBSOCKET,
+    POWER_SOURCE_SMARTTHINGS,
     TRIGGER_TV_TURNED_OFF,
     TVState,
 )
@@ -818,58 +819,12 @@ class TestCommandPaths:
         await coordinator.async_power_on()
         coordinator.async_request_refresh.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_power_on_from_cached_art_sends_real_power_on(self) -> None:
-        """Stale ART must not be trusted to dispatch exit-art-mode.
-
-        Observed on the bedroom LS03B 2026-08-22: after a power-off from art
-        the panel is physically dark, but `switch=off` cannot separate art
-        from dark on that model (no powerConsumption, tvChannelName stale
-        since 2025-12), so the machine stays in ART_MODE with the power truth
-        marked `cached`. `async_power_on()` then dispatched
-        `set_input_source` — an exit-art-mode command — at a dark TV instead
-        of an actual power-on.
-        """
-        coordinator = _build_coordinator()
-        coordinator._state_machine.force_state(
-            TVPowerState.ART_MODE, source="test"
-        )
-        coordinator._power_truth_source = POWER_SOURCE_CACHED
-        coordinator._st_input_source = "HDMI3"
-        coordinator._st_client.set_input_source = AsyncMock(return_value=True)
-        coordinator._st_client.power_on = AsyncMock(return_value=True)
-        coordinator._st_client.invalidate_health_cache = MagicMock()
-        coordinator._ws_manager = _ws(connected=False)
-        coordinator.async_request_refresh = AsyncMock()
-
-        await coordinator.async_power_on()
-
-        coordinator._st_client.set_input_source.assert_not_awaited()
-        coordinator._st_client.power_on.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_power_on_from_confirmed_art_still_exits_art_mode(
-        self,
-    ) -> None:
-        """A freshly confirmed ART panel keeps the exit-art-mode path."""
-        coordinator = _build_coordinator()
-        coordinator._state_machine.force_state(
-            TVPowerState.ART_MODE, source="test"
-        )
-        coordinator._power_truth_source = POWER_SOURCE_WEBSOCKET
-        coordinator._st_input_source = "HDMI3"
-        coordinator._st_client.set_input_source = AsyncMock(return_value=True)
-        coordinator._st_client.power_on = AsyncMock(return_value=True)
-        coordinator._st_client.invalidate_health_cache = MagicMock()
-        coordinator._ws_manager = _ws(connected=False)
-        coordinator.async_request_refresh = AsyncMock()
-
-        await coordinator.async_power_on()
-
-        coordinator._st_client.set_input_source.assert_awaited_once_with(
-            "HDMI3"
-        )
-        coordinator._st_client.power_on.assert_not_awaited()
+    # `test_power_on_from_cached_art_sends_real_power_on` and
+    # `test_power_on_from_confirmed_art_still_exits_art_mode` lived here.
+    # Both hand-set `_power_truth_source` and so pinned the v3.3.1 proxy
+    # rather than the property it stood for — neither could fail on C1's
+    # arming path. Replaced 2026-08-23 by `TestPowerOnFromArtMode`, which
+    # reaches the same states by running real poll sequences.
 
     @pytest.mark.asyncio
     async def test_power_off_requests_refresh_after_success(self) -> None:
@@ -1131,3 +1086,311 @@ class TestShutdown:
 
         assert order == ["super", "disconnect"]
         assert delete_issue.call_count >= 1
+
+
+# =========================================================================
+# C1 / C2 — provenance honesty and transitional evidence ordering
+# (2026-08-22 E2E review, fixed 2026-08-23)
+# =========================================================================
+
+
+def _arm_power_on(coordinator) -> None:
+    """Wire the two mutually exclusive `async_power_on` branches."""
+    coordinator._st_input_source = "HDMI3"
+    coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+    coordinator._st_client.set_input_source = AsyncMock(return_value=True)
+    coordinator._st_client.power_on = AsyncMock(return_value=True)
+    coordinator._st_client.invalidate_health_cache = MagicMock()
+    coordinator.async_request_refresh = AsyncMock()
+
+
+async def _poll_with(coordinator, status: dict) -> None:
+    """Run one real update cycle against a /status document."""
+    coordinator._st_client.get_device_status = AsyncMock(return_value=status)
+    await coordinator._async_update_data()
+
+
+class TestPowerTruthProvenance:
+    """C1 — `power_source_of_truth` must name what ESTABLISHED the state.
+
+    The property's contract is "which source last established the reported
+    power state". Evidence the state machine *ignored*, or merely *held* an
+    existing state against, established nothing and must leave the prior
+    provenance alone.
+    """
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_hold_leaves_prior_provenance_untouched(
+        self,
+    ) -> None:
+        """C1(a): `switch=off` held as ART_MODE means "art OR dark".
+
+        `(ART_MODE, ST_SWITCH_OFF_AMBIGUOUS) -> ART_MODE` is a hold, not an
+        observation: the document is equally consistent with a lit art panel
+        and a dark one. Relabelling truth `smartthings` there claims the
+        cloud saw something it did not.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._power_truth_source = POWER_SOURCE_CACHED
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        await _poll_with(coordinator, _status())
+
+        assert coordinator._state_machine.state == TVPowerState.ART_MODE
+        assert coordinator.power_source_of_truth == POWER_SOURCE_CACHED
+
+    @pytest.mark.asyncio
+    async def test_ignored_switch_on_does_not_relabel_provenance(self) -> None:
+        """C1(b): `(ART_MODE, ST_SWITCH_ON)` has no row — it is discarded.
+
+        `switch=on` seen while the machine sits in ART_MODE is powered ->
+        powered, so it is not an edge and bypasses every freshness gate. The
+        table has nothing to do with it, so the state is unchanged — yet the
+        old code stamped `smartthings` anyway, re-arming the v3.3.1 guard.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._power_truth_source = POWER_SOURCE_CACHED
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        await _poll_with(coordinator, _status(switch="on"))
+
+        assert coordinator._state_machine.state == TVPowerState.ART_MODE
+        assert coordinator.power_source_of_truth == POWER_SOURCE_CACHED
+
+    @pytest.mark.asyncio
+    async def test_positive_evidence_still_stamps_smartthings(self) -> None:
+        """The honest case must keep working: ST really did establish ON."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._power_truth_source = POWER_SOURCE_CACHED
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        await _poll_with(coordinator, _status(switch="on"))
+
+        assert coordinator.tv_state == TVState.ON
+        assert coordinator.power_source_of_truth == POWER_SOURCE_SMARTTHINGS
+
+
+class TestArtPanelConfirmation:
+    """The v3.3.1 guard, rebuilt on positive confirmation instead of a label.
+
+    `art_mode_status == ON` is the state machine's *memory*. The question
+    `async_power_on` actually needs to answer is "is this panel confirmed lit
+    right now?" — which only a positive art observation can answer, and which
+    any subsequent ambiguous observation revokes.
+    """
+
+    @pytest.mark.asyncio
+    async def test_fresh_art_evidence_confirms_the_panel(self) -> None:
+        """A fresh `tvChannelName=art` document is a lit panel, observed."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        await _poll_with(
+            coordinator,
+            _status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            ),
+        )
+
+        assert coordinator.tv_state == TVState.ART_MODE
+        assert coordinator.art_panel_confirmed is True
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_poll_revokes_an_earlier_confirmation(
+        self,
+    ) -> None:
+        """The bedroom LS03B incident, driven as a real poll sequence.
+
+        Poll 1 positively confirms art. Poll 2 is the ordinary `switch=off`
+        document that model serves for both art and dark — it is held as
+        ART_MODE, but it is not a sighting of a lit panel, so the earlier
+        confirmation must not survive it.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+
+        await _poll_with(
+            coordinator,
+            _status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            ),
+        )
+        assert coordinator.art_panel_confirmed is True
+
+        await _poll_with(coordinator, _status())
+
+        assert coordinator._state_machine.state == TVPowerState.ART_MODE
+        assert coordinator.art_panel_confirmed is False
+
+    @pytest.mark.asyncio
+    async def test_confirmation_expires_when_polling_stops(self) -> None:
+        """A confirmation with nothing to refresh it is not "right now"."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._art_confirmed_at = time.time() - (
+            ART_CONFIRMATION_MAX_AGE + 1
+        )
+
+        assert coordinator.art_panel_confirmed is False
+
+
+class TestPowerOnFromArtMode:
+    """`turn_on` may only aim exit-art-mode at a confirmed lit panel."""
+
+    @pytest.mark.asyncio
+    async def test_confirmed_art_panel_takes_the_exit_art_path(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+        await _poll_with(
+            coordinator,
+            _status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            ),
+        )
+        assert coordinator.tv_state == TVState.ART_MODE
+
+        _arm_power_on(coordinator)
+        await coordinator.async_power_on()
+
+        coordinator._st_client.set_input_source.assert_awaited_once_with(
+            "HDMI3"
+        )
+        coordinator._st_client.power_on.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_remembered_art_sends_a_real_power_on(self) -> None:
+        """Replaces the v3.3.1 test that hand-set `_power_truth_source`.
+
+        This is the 2026-08-22 16:22 incident state, reached the way the TV
+        reaches it: art confirmed, then the panel goes dark behind an
+        ambiguous `switch=off` the machine can only hold. `set_input_source`
+        aimed there is an exit-art-mode command at a dark TV.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+        await _poll_with(
+            coordinator,
+            _status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            ),
+        )
+        await _poll_with(coordinator, _status())
+        assert coordinator.art_mode_status == ArtModeStatus.ON
+
+        _arm_power_on(coordinator)
+        await coordinator.async_power_on()
+
+        coordinator._st_client.set_input_source.assert_not_awaited()
+        coordinator._st_client.power_on.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_switch_on_poll_cannot_rearm_the_exit_art_path(self) -> None:
+        """C1's arming path, end to end.
+
+        A `switch=on` document observed while the machine is stuck in
+        ART_MODE is ignored by the table but used to relabel provenance. With
+        the guard built on that label, one such poll re-armed exactly the
+        defect v3.3.1 shipped to fix.
+        """
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(
+            TVPowerState.STANDBY, source="test"
+        )
+        coordinator._ws_manager = _ws(connected=False, connect_result=False)
+        await _poll_with(
+            coordinator,
+            _status(
+                tvChannelName="art",
+                _tvChannelName_timestamp=_ts(seconds_ago=5),
+            ),
+        )
+        await _poll_with(coordinator, _status())
+        await _poll_with(coordinator, _status(switch="on"))
+        assert coordinator._state_machine.state == TVPowerState.ART_MODE
+
+        _arm_power_on(coordinator)
+        await coordinator.async_power_on()
+
+        coordinator._st_client.set_input_source.assert_not_awaited()
+        coordinator._st_client.power_on.assert_awaited_once()
+
+
+class TestTransitionalEvidenceOrdering:
+    """C2 — non-edge evidence was exempt from every ordering check.
+
+    During POWERING_ON the reported state is still the previous stable OFF,
+    so an OFF-classified document is "OFF vs OFF": not a power-class edge,
+    and therefore waved through `_accepts_power_edge` with no freshness test
+    at all — even though `(POWERING_ON, ST_SWITCH_OFF) -> OFF` resolves the
+    transition. The post-command refresh lands inside SmartThings' shadow
+    lag and can be served the pre-command document.
+    """
+
+    @staticmethod
+    def _pre_command_dark_doc() -> dict:
+        """A `switch=off` + <2W document from BEFORE the power-on."""
+        return _status(
+            switch="off",
+            power_consumption=0.4,
+            _switch_timestamp=_ts(seconds_ago=90),
+            _power_consumption_timestamp=_ts(seconds_ago=90),
+        )
+
+    @pytest.mark.asyncio
+    async def test_pre_command_evidence_cannot_resolve_powering_on(
+        self,
+    ) -> None:
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._ws_manager = _ws(connected=False, connect_result=True)
+        coordinator._async_confirm_powering_on = AsyncMock(return_value=False)
+        _arm_power_on(coordinator)
+
+        await coordinator.async_power_on()
+        assert coordinator._state_machine.state == TVPowerState.POWERING_ON
+
+        await _poll_with(coordinator, self._pre_command_dark_doc())
+
+        assert coordinator._state_machine.state == TVPowerState.POWERING_ON
+
+    @pytest.mark.asyncio
+    async def test_post_command_evidence_still_resolves_powering_on(
+        self,
+    ) -> None:
+        """The gate is ordering, not blanket refusal."""
+        coordinator = _build_coordinator()
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._ws_manager = _ws(connected=False, connect_result=True)
+        coordinator._async_confirm_powering_on = AsyncMock(return_value=False)
+        _arm_power_on(coordinator)
+
+        await coordinator.async_power_on()
+
+        await _poll_with(coordinator, _status(switch="on"))
+
+        assert coordinator._state_machine.state == TVPowerState.ON
