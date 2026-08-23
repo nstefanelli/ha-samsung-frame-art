@@ -44,9 +44,17 @@ class _OptimisticSwitch:
         self._optimistic_state = value
         self.async_write_ha_state()
 
+    def _optimistic_command_pending(self) -> bool:
+        """Is the command this optimistic value stands for still in flight?"""
+        return False
+
     def _handle_coordinator_update(self) -> None:
-        # Fresh evidence always wins over the optimistic value.
-        self._optimistic_state = None
+        # Fresh evidence wins over the optimistic value — but a refresh taken
+        # while the command the user just issued is still transitioning
+        # carries no evidence either way, and clearing on it snapped the
+        # toggle back mid-switch (C8).
+        if not self._optimistic_command_pending():
+            self._optimistic_state = None
         super()._handle_coordinator_update()
 
 
@@ -60,9 +68,21 @@ class FrameTVArtModeSwitch(_OptimisticSwitch, FrameTVEntity, SwitchEntity):
 
     _attr_icon = "mdi:image-frame"
 
+    # Which pending command each optimistic direction is waiting on (C8).
+    _PENDING_COMMAND = {True: "enter_art_mode", False: "exit_art_mode"}
+
     def __init__(self, coordinator: SamsungFrameCoordinator, entry: ConfigEntry) -> None:
         """Initialize the art mode switch."""
         super().__init__(coordinator, entry, "art_mode")
+
+    def _optimistic_command_pending(self) -> bool:
+        """True while the machine is still resolving the tap we made."""
+        if self._optimistic_state is None:
+            return False
+        return (
+            self.coordinator.pending_command
+            == self._PENDING_COMMAND[self._optimistic_state]
+        )
 
     @property
     def is_on(self) -> bool:
@@ -73,8 +93,18 @@ class FrameTVArtModeSwitch(_OptimisticSwitch, FrameTVEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        """Available for any TV that supports art mode."""
-        return super().available and self.coordinator.art_mode_supported
+        """Available on cloud truth alone — never on the local session.
+
+        This used to also require `coordinator.art_mode_supported`, whose one
+        writer is the WebSocket connect callback. That flag is False from
+        process start until the first successful connect of the current
+        runtime, and a panel showing art drops inbound traffic, so the
+        connect can never happen — hiding the toggle for exactly the restart
+        case the class exists to serve (C5, and the original P#7). The
+        command layer refuses a toggle that would wake a dark panel; that is
+        the right place for the check.
+        """
+        return super().available
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enter art mode."""

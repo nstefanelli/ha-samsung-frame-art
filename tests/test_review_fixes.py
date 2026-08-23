@@ -644,3 +644,417 @@ class TestReviewOfReviewFixes:
         from samsung_frame_art_v2.const import COMMAND_DEBOUNCE_SECONDS
 
         assert sent[1] - sent[0] >= COMMAND_DEBOUNCE_SECONDS * 0.9
+
+
+# =========================================================================
+# Phase 3 — C3 + C4 (2026-08-22 review, fixed 2026-08-23)
+# =========================================================================
+
+
+def _art_api(**art_methods):
+    """An ArtModeAPI over a live-looking manager with stubbed art methods."""
+    from samsung_frame_art_v2.api.art_mode import ArtModeAPI
+
+    manager = MagicMock()
+    manager.is_connected = True
+    manager.art = MagicMock()
+    manager.art.is_alive.return_value = True
+    for name, mock in art_methods.items():
+        setattr(manager.art, name, mock)
+    return ArtModeAPI(manager), manager
+
+
+def _vendored_art(reply):
+    """A vendored art client whose d2d request resolves to `reply`."""
+    from samsung_frame_art_v2.samsungtvws.async_art import SamsungTVAsyncArt
+
+    art = SamsungTVAsyncArt(host="127.0.0.1")
+    art._send_art_request = AsyncMock(return_value=reply)
+    return art
+
+
+class TestNoReplyIsFailure:
+    """C3 — three setters reported success with zero TV confirmation.
+
+    `select_image`, `delete`/`delete_list` and `change_matte` discarded the
+    d2d reply, and `wait_for_response` turns a no-reply into a silent None
+    after its internal 2s timeout — so the wrapper saw no exception and
+    returned True. v3.3.0 fixed exactly this for `set_photo_filter`; these
+    three were the stragglers.
+    """
+
+    @pytest.mark.asyncio
+    async def test_select_image_raises_when_tv_never_answered(self) -> None:
+        from samsung_frame_art_v2.samsungtvws import exceptions
+
+        art = _vendored_art(None)
+        with pytest.raises(exceptions.ResponseError):
+            await art.select_image("content_1")
+
+    @pytest.mark.asyncio
+    async def test_delete_raises_when_tv_never_answered(self) -> None:
+        from samsung_frame_art_v2.samsungtvws import exceptions
+
+        art = _vendored_art(None)
+        with pytest.raises(exceptions.ResponseError):
+            await art.delete("content_1")
+
+    @pytest.mark.asyncio
+    async def test_change_matte_raises_when_tv_never_answered(self) -> None:
+        from samsung_frame_art_v2.samsungtvws import exceptions
+
+        art = _vendored_art(None)
+        with pytest.raises(exceptions.ResponseError):
+            await art.change_matte("content_1", "modern_neutral")
+
+    @pytest.mark.asyncio
+    async def test_answered_requests_still_succeed(self) -> None:
+        art = _vendored_art({"content_id": "content_1"})
+
+        assert await art.select_image("content_1")
+        assert await art.delete("content_1")
+        assert await art.change_matte("content_1", "modern_neutral")
+
+    @pytest.mark.asyncio
+    async def test_select_artwork_wrapper_is_false_on_no_reply(self) -> None:
+        api, _ = _art_api(select_image=AsyncMock(return_value=None))
+        assert await api.select_artwork("content_1") is False
+
+    @pytest.mark.asyncio
+    async def test_delete_artwork_wrapper_is_false_on_no_reply(self) -> None:
+        api, _ = _art_api(delete=AsyncMock(return_value=None))
+        assert await api.delete_artwork("content_1") is False
+
+    @pytest.mark.asyncio
+    async def test_set_matte_wrapper_is_false_on_no_reply(self) -> None:
+        api, _ = _art_api(change_matte=AsyncMock(return_value=None))
+        assert await api.set_matte("content_1", "modern") is False
+
+    @pytest.mark.asyncio
+    async def test_wrappers_still_succeed_on_a_real_reply(self) -> None:
+        api, _ = _art_api(
+            select_image=AsyncMock(return_value={"ok": 1}),
+            delete=AsyncMock(return_value={"ok": 1}),
+            change_matte=AsyncMock(return_value={"ok": 1}),
+        )
+        assert await api.select_artwork("content_1") is True
+        assert await api.delete_artwork("content_1") is True
+        assert await api.set_matte("content_1", "modern") is True
+
+
+class TestMatteNone:
+    """C4 — `matte_type: "none"` composed to the invalid id `none_neutral`.
+
+    `"none"` is a first-class option in `MATTE_TYPES` and the vendored
+    contract's explicit no-matte value, but `matte_color` defaults to
+    `"neutral"` at every layer, so bare `"none"` was unreachable through the
+    service or the select — removing a matte could never work.
+    """
+
+    def test_none_never_takes_a_color_suffix(self) -> None:
+        from samsung_frame_art_v2.const import compose_matte_id
+
+        assert compose_matte_id("none", "neutral") == "none"
+        assert compose_matte_id("none", "polar") == "none"
+        assert compose_matte_id("none", "") == "none"
+        assert compose_matte_id("none", None) == "none"
+
+    def test_other_types_still_compose_with_their_color(self) -> None:
+        from samsung_frame_art_v2.const import compose_matte_id
+
+        assert compose_matte_id("modern", "neutral") == "modern_neutral"
+        assert compose_matte_id("flexible", "polar") == "flexible_polar"
+        assert compose_matte_id("modern", "") == "modern"
+        assert compose_matte_id("modern", None) == "modern"
+
+    @pytest.mark.asyncio
+    async def test_set_matte_sends_bare_none_to_the_tv(self) -> None:
+        change_matte = AsyncMock(return_value={"ok": 1})
+        api, manager = _art_api(change_matte=change_matte)
+
+        # The color the select and the service both default to.
+        assert await api.set_matte("content_1", "none", "neutral") is True
+
+        manager.art.change_matte.assert_awaited_once_with("content_1", "none")
+
+
+# =========================================================================
+# Phase 3 — minors C10-C14, C16 (2026-08-22 review, fixed 2026-08-23)
+# =========================================================================
+
+
+class TestArtSensorsDoNotInventValues:
+    """C10 — `artwork_count` reported a confident 0 with the art WS down.
+
+    The sensor extends the cloud-truth base (effectively always available),
+    but its value comes from art-WebSocket-only data that `_clear_art_caches`
+    empties on every disconnect. `native_value` returned an int
+    unconditionally, so a dead or never-paired socket produced an *available*
+    MEASUREMENT sensor stating 0 — written to long-term statistics. That is
+    the live symptom during the living-room pairing breakage: `artwork_count`
+    sitting at 0 in recorder history for days.
+    """
+
+    @staticmethod
+    def _sensors(coordinator):
+        from samsung_frame_art_v2 import sensor as sensor_mod
+
+        coordinator._st_enabled = True
+
+        return (
+            sensor_mod.FrameTVArtworkCountSensor(coordinator, coordinator.entry),
+            sensor_mod.FrameTVCurrentArtworkSensor(coordinator, coordinator.entry),
+        )
+
+    def test_count_is_unknown_not_zero_without_a_session(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=False)
+        count, _current = self._sensors(coordinator)
+
+        assert count.native_value is None
+
+    def test_count_is_reported_when_the_session_is_live(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._artwork_list = [{"content_id": "a"}, {"content_id": "b"}]
+        count, _current = self._sensors(coordinator)
+
+        assert count.native_value == 2
+
+    def test_a_live_session_with_no_artwork_still_reports_zero(self) -> None:
+        """Zero is a real reading when we can actually see the gallery."""
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._artwork_list = []
+        count, _current = self._sensors(coordinator)
+
+        assert count.native_value == 0
+
+
+class TestSendKeyNormalisation:
+    """C11 — a lowercase `key_power` became `KEY_KEY_POWER`.
+
+    `startswith("KEY_")` is case-sensitive and the schema is bare
+    `cv.string`, so a lowercase spelling was double-prefixed. The TV ignores
+    the unknown key and the transport-level send succeeds, so the service
+    reported success for a silent no-op — and the mangled key also skipped
+    the KEY_POWER state-synthesis block.
+    """
+
+    @pytest.mark.asyncio
+    async def test_lowercase_key_is_not_double_prefixed(self) -> None:
+        from samsung_frame_art_v2.media_player import _svc_send_key
+
+        coordinator = MagicMock()
+        coordinator.async_send_key = AsyncMock()
+        coordinator.tv_state = TVState.OFF
+
+        await _svc_send_key(MagicMock(), coordinator, {"key": "key_power"})
+
+        coordinator.async_send_key.assert_awaited_once_with("KEY_POWER")
+
+    @pytest.mark.asyncio
+    async def test_lowercase_key_still_synthesises_state(self) -> None:
+        """The mangled key used to skip the KEY_POWER handling entirely."""
+        from samsung_frame_art_v2.media_player import _svc_send_key
+
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator.async_send_key = AsyncMock()
+        coordinator.async_request_refresh = AsyncMock()
+
+        await _svc_send_key(MagicMock(), coordinator, {"key": "key_power"})
+
+        assert (
+            coordinator._state_machine.state
+            == TVPowerState.ENTERING_ART_MODE
+        )
+
+    @pytest.mark.asyncio
+    async def test_bare_lowercase_names_still_get_the_prefix(self) -> None:
+        from samsung_frame_art_v2.media_player import _svc_send_key
+
+        coordinator = MagicMock()
+        coordinator.async_send_key = AsyncMock()
+        coordinator.tv_state = TVState.OFF
+
+        await _svc_send_key(MagicMock(), coordinator, {"key": "volup"})
+
+        coordinator.async_send_key.assert_awaited_once_with("KEY_VOLUP")
+
+
+class TestArtworkChangedIsDeferredNotDropped:
+    """C12 — the trigger was lost when the push landed mid-transition.
+
+    `_fire_trigger_event` returns silently while transitional, but the
+    content_changed handler advanced `_previous_artwork_id` unconditionally —
+    so the poll-side detector then saw no delta and never fired either.
+    Suppression plus baseline-advance turns "defer" into "drop".
+    """
+
+    def test_baseline_is_not_advanced_by_a_suppressed_trigger(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+        coordinator._previous_artwork_id = "art-1"
+        coordinator._state_machine.process_event(
+            StateEvent.CMD_ENTER_ART_MODE
+        )
+        assert coordinator._state_machine.state.is_transitional
+
+        coordinator._on_art_event("content_changed", {"content_id": "art-2"})
+
+        # The push is still recorded as the current artwork...
+        assert coordinator.current_artwork == {"content_id": "art-2"}
+        # ...but the trigger baseline still remembers the pre-change id, so
+        # the poll-side detector can still see the delta and fire.
+        assert coordinator._previous_artwork_id == "art-1"
+
+    def test_baseline_advances_when_the_trigger_actually_fires(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._ws_manager = MagicMock(is_connected=True)
+        coordinator._state_machine.force_state(
+            TVPowerState.ART_MODE, source="test"
+        )
+        coordinator._previous_artwork_id = "art-1"
+        coordinator._get_device_id = MagicMock(return_value="dev-1")
+
+        coordinator._on_art_event("content_changed", {"content_id": "art-2"})
+
+        assert coordinator._previous_artwork_id == "art-2"
+
+
+class TestTransportErrorsAreReported:
+    """C13 — most art operations swallowed transport errors.
+
+    Only `check_status_only`, `set_photo_filter` and `set_motion_sensitivity`
+    had the dedicated `(ConnectionClosed, OSError) -> _report_transport_error`
+    branch; everything else let those fall into the generic handler, so a
+    dead art channel stayed invisible to the manager. The persistent case is
+    a send-side `OSError` on a socket whose read side is still healthy, which
+    the keepalive monitor never reaps.
+    """
+
+    @pytest.mark.parametrize(
+        ("method", "art_method", "args"),
+        [
+            ("select_artwork", "select_image", ("content_1",)),
+            ("delete_artwork", "delete", ("content_1",)),
+            ("set_matte", "change_matte", ("content_1", "modern")),
+            ("set_brightness", "set_brightness", (5,)),
+            ("set_slideshow", "set_slideshow_status", ()),
+            ("set_favorite", "set_favourite", ("content_1", True)),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_send_side_oserror_marks_the_transport_dead(
+        self, method: str, art_method: str, args: tuple
+    ) -> None:
+        api, manager = _art_api(
+            **{art_method: AsyncMock(side_effect=OSError("send failed"))}
+        )
+
+        assert await getattr(api, method)(*args) is False
+
+        manager.mark_transport_dead.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_upload_reports_a_dead_transport(self) -> None:
+        api, manager = _art_api(upload=AsyncMock(side_effect=OSError("gone")))
+
+        assert await api.upload_image(b"jpegbytes") is None
+
+        manager.mark_transport_dead.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_fetch_all_status_gate_reports_a_dead_transport(self) -> None:
+        api, manager = _art_api(
+            get_artmode=AsyncMock(side_effect=OSError("gone"))
+        )
+
+        assert (await api.fetch_all()).art_mode_status == "unavailable"
+
+        manager.mark_transport_dead.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_sub_fetch_reports_a_dead_transport(self) -> None:
+        api, manager = _art_api(
+            get_artmode=AsyncMock(return_value="on"),
+            available=AsyncMock(side_effect=OSError("gone")),
+            get_current=AsyncMock(return_value={"content_id": "a"}),
+            get_slideshow_status=AsyncMock(return_value={}),
+            get_brightness=AsyncMock(return_value=5),
+            get_artmode_settings=AsyncMock(return_value="high"),
+        )
+
+        await api.fetch_all()
+
+        manager.mark_transport_dead.assert_called()
+
+
+class TestCloseResolvesWaitersSafely:
+    """C14 — `close()` cancelled pending futures.
+
+    The fork's own displaced-waiter patch explains why that is wrong: a
+    waiter parked in `wait_for_response` gets `CancelledError`, which is a
+    `BaseException` and is caught by neither the `TimeoutError` handler nor
+    ArtModeAPI's `except Exception` — so it tears out of the service handler
+    as raw task cancellation instead of the clean `CommandError`. The trigger
+    is real: a poll that classifies confirmed OFF disconnects, and
+    `disconnect` awaits `close()` while a request future is registered.
+    """
+
+    @pytest.mark.asyncio
+    async def test_pending_waiter_gets_a_timeout_not_a_cancellation(
+        self,
+    ) -> None:
+        from samsung_frame_art_v2.samsungtvws.async_art import SamsungTVAsyncArt
+
+        art = SamsungTVAsyncArt(host="127.0.0.1")
+        waiter = asyncio.ensure_future(
+            art.wait_for_response("req-1", timeout=30)
+        )
+        await asyncio.sleep(0)
+        assert "req-1" in art.pending_requests
+
+        await art.close()
+
+        # wait_for_response converts its own TimeoutError into a None result;
+        # what must NOT happen is CancelledError escaping to the caller.
+        assert await waiter is None
+        assert art.pending_requests == {}
+
+
+class TestRateLimiterFirstCall:
+    """C16 — `_last_call = 0` is indistinguishable from "called at boot".
+
+    `time.monotonic()` starts near zero on a freshly booted host, so the
+    never-called sentinel reads as a call that just happened, and `acquire()`
+    sleeps out the whole window rather than skipping it. Same bug class the
+    project already root-caused for `_last_mac_discovery_attempt`.
+    """
+
+    def test_first_call_is_allowed_however_recently_the_host_booted(
+        self,
+    ) -> None:
+        """`monotonic()` is small right after boot; that is not a call.
+
+        Asserted against a huge interval so the test cannot pass merely
+        because the CI host happens to have been up for a while.
+        """
+        from samsung_frame_art_v2.core.retry import RateLimiter
+
+        limiter = RateLimiter(min_interval=86_400.0)
+
+        assert limiter.time_until_allowed == 0
+
+    @pytest.mark.asyncio
+    async def test_second_call_still_waits(self) -> None:
+        from samsung_frame_art_v2.core.retry import RateLimiter
+
+        limiter = RateLimiter(min_interval=86_400.0)
+
+        await limiter.acquire()
+
+        assert limiter.time_until_allowed > 86_000.0

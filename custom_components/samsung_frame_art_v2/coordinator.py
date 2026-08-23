@@ -28,6 +28,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .core.state_machine import TVStateMachine, TVPowerState, StateEvent
+from .core.st_entry import _get_smartthings_data, _is_usable_st_entry
 from .samsungtvws.async_rest import SamsungTVAsyncRest
 from .core.retry import BackoffConfig
 from .api.smartthings import SmartThingsClient, SmartThingsConfig
@@ -145,6 +146,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # SmartThings configuration
         self._st_device_id = entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
         self._st_entry_id = st_entry_id
+        # C15: set once we have asked HA to reload us onto a re-added
+        # SmartThings account, so a later poll cannot queue a second reload.
+        self._st_rebind_reload_scheduled = False
         self._st_enabled = bool(st_data and self._st_device_id and st_entry_id)
 
         # Initialize state machine. The callback only notifies listeners
@@ -572,9 +576,16 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             if content_id:
                 previous_id = self._previous_artwork_id
                 self._current_artwork = {"content_id": content_id}
-                if previous_id is not None and content_id != previous_id:
-                    self._fire_trigger_event(TRIGGER_ARTWORK_CHANGED)
-                self._previous_artwork_id = content_id
+                changed = previous_id is not None and content_id != previous_id
+                # Advance the baseline only when the trigger actually fired.
+                # Suppressing the event during a transition while advancing
+                # the baseline anyway meant the poll-side detector then saw
+                # no delta either, and `artwork_changed` was dropped rather
+                # than deferred (C12).
+                if not changed or self._fire_trigger_event(
+                    TRIGGER_ARTWORK_CHANGED
+                ):
+                    self._previous_artwork_id = content_id
                 self.async_update_listeners()
 
     def _on_ws_pairing_failure(self, streak: int) -> None:
@@ -826,21 +837,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             self._device_id = device.id
         return self._device_id
 
-    def _fire_trigger_event(self, trigger_type: str) -> None:
-        """Fire a device trigger event."""
+    def _fire_trigger_event(self, trigger_type: str) -> bool:
+        """Fire a device trigger event. Returns whether it actually fired.
+
+        Callers that keep a "last announced" baseline must not advance it on
+        a False return, or suppression turns into permanent loss (C12).
+        """
         # Don't fire events during transitional states
         if self._state_machine.is_transitioning:
             _LOGGER.debug("Suppressing %s trigger during transition", trigger_type)
-            return
+            return False
 
         device_id = self._get_device_id()
         if not device_id:
-            return
+            return False
         event_data = {
             CONF_DEVICE_ID: device_id,
             CONF_TYPE: trigger_type,
         }
         self.hass.bus.async_fire(f"{DOMAIN}_event", event_data)
+        return True
 
     def _check_and_fire_triggers(self) -> None:
         """Check for state changes and fire trigger events."""
@@ -896,6 +912,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         """
         # Check for timed-out transitions
         self._state_machine.check_transition_timeout()
+
+        self._check_st_entry_binding()
 
         poll = await self._async_poll_smartthings()
 
@@ -1430,6 +1448,48 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 self.entry, data={**self.entry.data, CONF_MAC: mac}
             )
 
+    def _check_st_entry_binding(self) -> None:
+        """Notice a SmartThings account that was re-added under a new id (C15).
+
+        Deleting and re-adding SmartThings while we are loaded strands us on
+        the removed entry id: both token resolution and the runtime_data
+        fallback look it up, and `_request` deliberately returns None rather
+        than raising `AuthenticationError`, so not even a reauth Repairs
+        issue fires. The domain search that heals this ran only in
+        `async_setup_entry`, so the user lost all cloud evidence and every
+        cloud command until the next restart.
+
+        Only a *better* binding triggers the reload: if nothing usable owns
+        the device there is nothing to re-bind onto, and reloading anyway
+        would loop.
+        """
+        if not self._st_enabled or self._st_rebind_reload_scheduled:
+            return
+        st_entry = self.hass.config_entries.async_get_entry(self._st_entry_id)
+        if st_entry is not None and _is_usable_st_entry(st_entry):
+            return
+
+        _, resolved_id, owns_device = _get_smartthings_data(
+            self.hass, self._st_entry_id, self._st_device_id
+        )
+        if not owns_device or resolved_id == self._st_entry_id:
+            return
+
+        self._st_rebind_reload_scheduled = True
+        _LOGGER.warning(
+            "SmartThings entry %s no longer resolves for %s; entry %s now "
+            "owns the device. Reloading this integration to re-bind.",
+            self._st_entry_id,
+            self._host,
+            resolved_id,
+        )
+        # `async_reload` is a coroutine function: calling it without
+        # scheduling would leave the reload undone and only surface as an
+        # "coroutine was never awaited" warning.
+        self.hass.async_create_task(
+            self.hass.config_entries.async_reload(self.entry.entry_id)
+        )
+
     def _get_status_from_runtime_data(self) -> dict | None:
         """Read device status from SmartThings runtime_data (in-memory, webhook-updated).
 
@@ -1916,16 +1976,21 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             return False
         return True
 
-    async def async_set_art_mode(self, enabled: bool) -> None:
-        """Toggle art mode.
+    async def async_set_art_mode(self, enabled: bool) -> bool:
+        """Toggle art mode. Returns False when the toggle was refused.
 
         The guards are re-evaluated INSIDE `_command_lock` (W#8): unlocked,
         two concurrent callers both read the pre-toggle state, both pass, and
         the second KEY_POWER undoes the first.
+
+        A refusal is deliberate — KEY_POWER at a panel that is not confirmed
+        fully on would wake a dark TV rather than switch it into art — but it
+        is still a no-op, and the caller has to be able to tell it apart from
+        a dispatched command (C9).
         """
         async with self._command_lock:
             if not self._art_mode_toggle_needed(enabled):
-                return
+                return False
             await self._debounce_locked()
             if not await self._ws_manager.send_key("KEY_POWER"):
                 raise CommandError(
@@ -1937,6 +2002,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 else StateEvent.CMD_EXIT_ART_MODE
             )
         await asyncio.sleep(0.5)
+        return True
 
     async def async_select_source(self, source: str) -> None:
         """Select input source."""

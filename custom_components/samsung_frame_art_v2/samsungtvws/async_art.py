@@ -125,10 +125,24 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
         - Clears all callbacks to prevent circular references
         - Closes aiohttp session
         """
-        # Cancel all pending requests to prevent memory leaks
+        # Resolve pending requests so they cannot leak.
+        #
+        # Local patch (2026-08-23, C14): TimeoutError, NOT cancel() — the
+        # same reasoning as the displaced-waiter patch in
+        # `_send_art_request`. A waiter parked inside `wait_for_response`'s
+        # `asyncio.wait_for` receives CancelledError, which is a
+        # BaseException and is caught by neither that method's
+        # `except TimeoutError` nor ArtModeAPI's `except Exception` — so it
+        # tore out of whatever service handler made the call as raw task
+        # cancellation instead of the clean CommandError every other failure
+        # path produces. The trigger is ordinary: a poll that classifies the
+        # panel confirmed-OFF disconnects, and disconnect awaits close().
         for request_id, future in list(self.pending_requests.items()):
             if not future.done():
-                future.cancel()
+                future.set_exception(asyncio.TimeoutError())
+                # Mark it retrieved: a waiter that has already gone away must
+                # not produce "Future exception was never retrieved".
+                future.add_done_callback(lambda fut: fut.exception())
         self.pending_requests.clear()
 
         # Clear callbacks to prevent circular references and dangling callbacks
@@ -534,18 +548,27 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
         return data["content_id"] if data else None
 
     async def delete(self, content_id):
-        await self.delete_list([content_id])
+        return await self.delete_list([content_id])
 
     async def delete_list(self, content_ids):
+        # Local patch (2026-08-23, C3): verify the TV answered. This used to
+        # discard the reply, and `wait_for_response` turns a no-reply into a
+        # silent None after its internal 2s timeout — so a delete of an
+        # already-purged content_id, or one to a panel replying slower than
+        # 2s (routine in art standby), was reported as a success.
         content_id_list = [{"content_id": item} for item in content_ids]
-        await self._send_art_request(
+        data = await self._send_art_request(
             {   "request": "delete_image_list",
                 "content_id_list": content_id_list
             }
         )
+        if not data:
+            raise exceptions.ResponseError("No response from TV")
+        return data
 
     async def select_image(self, content_id, category=None, show=True):
-        await self._send_art_request(
+        # Local patch (2026-08-23, C3): see delete_list above.
+        data = await self._send_art_request(
             {
                 "request": "select_image",
                 "category_id": category,
@@ -553,6 +576,9 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
                 "show": show,
             }
         )
+        if not data:
+            raise exceptions.ResponseError("No response from TV")
+        return data
 
     async def get_artmode(self):
         data = await self._send_art_request(
@@ -595,4 +621,10 @@ class SamsungTVAsyncArt(SamsungTVWSAsyncConnection):
                       }
         if portrait_matte:
             art_request["portrait_matte_id"] = portrait_matte
-        await self._send_art_request(art_request)
+        # Local patch (2026-08-23, C3): see delete_list above. A TV that
+        # silently ignores an unsupported matte for the image size used to
+        # report success.
+        data = await self._send_art_request(art_request)
+        if not data:
+            raise exceptions.ResponseError("No response from TV")
+        return data

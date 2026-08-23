@@ -133,8 +133,17 @@ class FrameTVArtworkCountSensor(FrameTVEntity, SensorEntity):
         super().__init__(coordinator, entry, "artwork_count")
 
     @property
-    def native_value(self) -> int:
-        """Return how many artworks are stored on the TV."""
+    def native_value(self) -> int | None:
+        """Return how many artworks are stored on the TV, if we can see it.
+
+        The gallery is art-WebSocket-only data, and `_clear_art_caches`
+        empties it on every disconnect — so without a live session the honest
+        answer is "unknown", not zero (C10). Returning 0 made a MEASUREMENT
+        sensor state a confident, wrong number and write it to long-term
+        statistics for as long as the pairing stayed broken.
+        """
+        if not self.coordinator.is_connected:
+            return None
         return self.coordinator.artwork_count
 
 

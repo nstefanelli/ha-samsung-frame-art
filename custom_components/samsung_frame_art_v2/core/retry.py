@@ -291,13 +291,19 @@ class RateLimiter:
             min_interval: Minimum seconds between calls
         """
         self.min_interval = min_interval
-        self._last_call: float = 0
+        # None, not 0: `time.monotonic()` starts near zero on a freshly
+        # booted host, so a 0 sentinel reads as "called just now" and the
+        # first call sleeps out the whole window (C16) — the same bug class
+        # already root-caused for `_last_mac_discovery_attempt`.
+        self._last_call: float | None = None
         # Created lazily: __init__ may run without a running event loop
         self._lock: asyncio.Lock | None = None
 
     @property
     def time_until_allowed(self) -> float:
         """Seconds until next call is allowed."""
+        if self._last_call is None:
+            return 0
         elapsed = time.monotonic() - self._last_call
         return max(0, self.min_interval - elapsed)
 

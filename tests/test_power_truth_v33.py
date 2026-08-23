@@ -1004,10 +1004,13 @@ class TestSmartThingsEntryResolution:
         hass.config_entries.async_get_entry.return_value = None
         hass.config_entries.async_entries.return_value = [other, ours]
 
-        st_data, actual = _get_smartthings_data(hass, "st-stale", "device-1")
+        st_data, actual, owns_device = _get_smartthings_data(
+            hass, "st-stale", "device-1"
+        )
 
         assert actual == "st-current"
         assert st_data is ours.runtime_data
+        assert owns_device is True
 
     def test_unloaded_stored_entry_falls_back(self) -> None:
         from samsung_frame_art_v2 import _get_smartthings_data
@@ -1018,7 +1021,7 @@ class TestSmartThingsEntryResolution:
         hass.config_entries.async_get_entry.return_value = stale
         hass.config_entries.async_entries.return_value = [live]
 
-        _, actual = _get_smartthings_data(hass, "st-stale", "device-1")
+        _, actual, _owns = _get_smartthings_data(hass, "st-stale", "device-1")
 
         assert actual == "st-current"
 
@@ -1035,7 +1038,7 @@ class TestSmartThingsEntryResolution:
 
         with patch(
             "samsung_frame_art_v2._get_smartthings_data",
-            return_value=(MagicMock(devices={}), "st-current"),
+            return_value=(MagicMock(devices={}), "st-current", True),
         ):
             with patch(
                 "samsung_frame_art_v2.SamsungFrameCoordinator"
@@ -1394,3 +1397,158 @@ class TestTransitionalEvidenceOrdering:
         await _poll_with(coordinator, _status(switch="on"))
 
         assert coordinator._state_machine.state == TVPowerState.ON
+
+
+# =========================================================================
+# Phase 3 — C7 + C15 (2026-08-22 review, fixed 2026-08-23)
+# =========================================================================
+
+
+def _st_account(entry_id: str, devices: dict, *, loaded: bool = True):
+    """A stand-in for a SmartThings config entry holding `devices`."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry = MagicMock()
+    entry.entry_id = entry_id
+    entry.title = f"SmartThings {entry_id}"
+    entry.state = (
+        ConfigEntryState.LOADED if loaded else ConfigEntryState.NOT_LOADED
+    )
+    entry.runtime_data = MagicMock(devices=devices, client=MagicMock())
+    return entry
+
+
+class TestOwnerlessEntryIsNeverPersisted:
+    """C7 — a permanent binding to an account that does not own the TV.
+
+    When the stored entry is unusable and no loaded candidate lists the
+    device, the fallback picks `candidates[0]` — an account its own warning
+    says does not contain the TV — and setup persisted that id before any
+    device-presence validation. Once written the binding is permanent: the
+    stored-entry path only checks usability, never ownership, so the correct
+    account is never re-preferred even after its reauth is fixed. Only
+    delete-and-re-add recovers.
+    """
+
+    def test_resolution_reports_that_the_fallback_is_ownerless(self) -> None:
+        from samsung_frame_art_v2 import _get_smartthings_data
+
+        stranger = _st_account("st-other", {"someone-elses-tv": object()})
+        hass = _build_hass()
+        hass.config_entries.async_get_entry.return_value = None
+        hass.config_entries.async_entries.return_value = [stranger]
+
+        st_data, actual, owns_device = _get_smartthings_data(
+            hass, "st-stale", "device-1"
+        )
+
+        assert st_data is stranger.runtime_data  # usable for this session
+        assert actual == "st-other"
+        assert owns_device is False
+
+    def test_usable_stored_entry_without_the_device_yields_to_the_owner(
+        self,
+    ) -> None:
+        """The stored-entry path never checked ownership at all."""
+        from samsung_frame_art_v2 import _get_smartthings_data
+
+        stored = _st_account("st-other", {"someone-elses-tv": object()})
+        owner = _st_account("st-owner", {"device-1": object()})
+        hass = _build_hass()
+        hass.config_entries.async_get_entry.return_value = stored
+        hass.config_entries.async_entries.return_value = [stored, owner]
+
+        _, actual, owns_device = _get_smartthings_data(
+            hass, "st-other", "device-1"
+        )
+
+        assert actual == "st-owner"
+        assert owns_device is True
+
+    @pytest.mark.asyncio
+    async def test_setup_does_not_persist_an_ownerless_fallback(self) -> None:
+        from samsung_frame_art_v2 import async_setup_entry
+
+        hass = _build_hass()
+        hass.data = {}
+        hass.services.has_service = MagicMock(return_value=True)
+        hass.config_entries.async_forward_entry_setups = AsyncMock()
+        hass.config_entries.async_update_entry = MagicMock()
+
+        with patch(
+            "samsung_frame_art_v2._get_smartthings_data",
+            return_value=(MagicMock(devices={}), "st-other", False),
+        ), patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls:
+            cls.return_value.async_config_entry_first_refresh = AsyncMock()
+            assert await async_setup_entry(hass, _build_entry()) is True
+
+        hass.config_entries.async_update_entry.assert_not_called()
+
+
+class TestSmartThingsReconfiguredAtRuntime:
+    """C15 — deleting and re-adding SmartThings stranded the coordinator.
+
+    Token resolution and the runtime_data fallback both resolve the stored
+    entry id, and the domain search that heals it ran only in
+    `async_setup_entry`. `_request` deliberately returns None rather than
+    raising `AuthenticationError`, so no reauth Repairs issue fires either:
+    the user gets warn-once log lines and total loss of cloud evidence and
+    commands until a restart.
+    """
+
+    def test_poll_reloads_us_when_the_account_moved(self) -> None:
+        coordinator = _build_coordinator()
+        owner = _st_account("st-new", {coordinator._st_device_id: object()})
+        hass = coordinator.hass
+        hass.config_entries.async_get_entry.return_value = None  # ours is gone
+        hass.config_entries.async_entries.return_value = [owner]
+        hass.config_entries.async_reload = AsyncMock()
+
+        coordinator._check_st_entry_binding()
+
+        hass.config_entries.async_reload.assert_called_once_with(
+            coordinator.entry.entry_id
+        )
+        # ...and actually scheduled. Calling the coroutine function without
+        # handing it to the loop leaves the reload undone, visible only as a
+        # "coroutine was never awaited" warning.
+        hass.async_create_task.assert_called_once()
+
+    def test_no_reload_when_nothing_better_exists(self) -> None:
+        """A missing account with no replacement must not loop on reloads."""
+        coordinator = _build_coordinator()
+        hass = coordinator.hass
+        hass.config_entries.async_get_entry.return_value = None
+        hass.config_entries.async_entries.return_value = []
+        hass.config_entries.async_reload = AsyncMock()
+
+        coordinator._check_st_entry_binding()
+
+        hass.config_entries.async_reload.assert_not_called()
+
+    def test_reload_is_scheduled_only_once(self) -> None:
+        coordinator = _build_coordinator()
+        owner = _st_account("st-new", {coordinator._st_device_id: object()})
+        hass = coordinator.hass
+        hass.config_entries.async_get_entry.return_value = None
+        hass.config_entries.async_entries.return_value = [owner]
+        hass.config_entries.async_reload = AsyncMock()
+
+        coordinator._check_st_entry_binding()
+        coordinator._check_st_entry_binding()
+
+        assert hass.config_entries.async_reload.call_count == 1
+
+    def test_a_healthy_binding_costs_one_lookup_and_does_nothing(self) -> None:
+        coordinator = _build_coordinator()
+        ours = _st_account(
+            coordinator._st_entry_id, {coordinator._st_device_id: object()}
+        )
+        hass = coordinator.hass
+        hass.config_entries.async_get_entry.return_value = ours
+        hass.config_entries.async_reload = AsyncMock()
+
+        coordinator._check_st_entry_binding()
+
+        hass.config_entries.async_reload.assert_not_called()
+        hass.config_entries.async_entries.assert_not_called()

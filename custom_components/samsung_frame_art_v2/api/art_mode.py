@@ -16,6 +16,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 
+from ..const import compose_matte_id
 from ..core.retry import ExponentialBackoff, BackoffConfig
 from ..samsungtvws.async_art import SamsungTVAsyncArt
 
@@ -279,6 +280,9 @@ class ArtModeAPI:
             had_any_success = True
         except asyncio.TimeoutError:
             errors.append("get_artmode timeout")
+        except (ConnectionClosed, OSError) as err:
+            self._report_transport_error(err, "fetch_all status")
+            errors.append(f"get_artmode: {err}")
         except Exception as err:
             errors.append(f"get_artmode: {err}")
 
@@ -300,6 +304,10 @@ class ArtModeAPI:
                 return result
             except asyncio.TimeoutError:
                 errors.append("available timeout")
+            except (ConnectionClosed, OSError) as err:
+                self._report_transport_error(err, "available")
+                errors.append(f"available: {err}")
+                return None
             except Exception as err:
                 errors.append(f"available: {err}")
             return None
@@ -312,6 +320,10 @@ class ArtModeAPI:
                 return result
             except asyncio.TimeoutError:
                 errors.append("get_current timeout")
+            except (ConnectionClosed, OSError) as err:
+                self._report_transport_error(err, "get_current")
+                errors.append(f"get_current: {err}")
+                return None
             except Exception as err:
                 errors.append(f"get_current: {err}")
             return None
@@ -324,6 +336,10 @@ class ArtModeAPI:
                 return result
             except asyncio.TimeoutError:
                 errors.append("get_slideshow_status timeout")
+            except (ConnectionClosed, OSError) as err:
+                self._report_transport_error(err, "get_slideshow_status")
+                errors.append(f"get_slideshow_status: {err}")
+                return None
             except Exception as err:
                 errors.append(f"get_slideshow_status: {err}")
             return None
@@ -341,6 +357,10 @@ class ArtModeAPI:
                     return raw_value * 10
             except asyncio.TimeoutError:
                 errors.append("get_brightness timeout")
+            except (ConnectionClosed, OSError) as err:
+                self._report_transport_error(err, "get_brightness")
+                errors.append(f"get_brightness: {err}")
+                return None
             except Exception as err:
                 errors.append(f"get_brightness: {err}")
             return None
@@ -358,6 +378,10 @@ class ArtModeAPI:
                 return TV_TO_SENSITIVITY.get(str(raw), "medium")
             except asyncio.TimeoutError:
                 errors.append("motion_sensitivity timeout")
+            except (ConnectionClosed, OSError) as err:
+                self._report_transport_error(err, "motion_sensitivity")
+                errors.append(f"motion_sensitivity: {err}")
+                return None
             except Exception as err:
                 errors.append(f"motion_sensitivity: {err}")
             return None
@@ -413,18 +437,30 @@ class ArtModeAPI:
         timeout = timeout or self._config.default_timeout
 
         try:
-            await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 self._art.select_image(content_id, show=show),
                 timeout=timeout,
             )
-            _LOGGER.debug("Selected artwork: %s", content_id)
-            return True
         except asyncio.TimeoutError:
             _LOGGER.warning("Select artwork timeout: %s", content_id)
+            return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "select_artwork")
             return False
         except Exception as err:
             _LOGGER.error("Select artwork error: %s", err)
             return False
+
+        if not result:
+            # No d2d reply: the TV never confirmed the selection (C3).
+            _LOGGER.warning(
+                "Select artwork %s not confirmed by the TV", content_id
+            )
+            return False
+
+        _LOGGER.debug("Selected artwork: %s", content_id)
+        return True
 
     async def upload_image(
         self,
@@ -465,6 +501,10 @@ class ArtModeAPI:
         except asyncio.TimeoutError:
             _LOGGER.warning("Upload image timeout")
             return None
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "upload_image")
+            return None
         except Exception as err:
             _LOGGER.error("Upload image error: %s", err)
             return None
@@ -489,18 +529,31 @@ class ArtModeAPI:
         timeout = timeout or self._config.default_timeout
 
         try:
-            await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 self._art.delete(content_id),
                 timeout=timeout,
             )
-            _LOGGER.debug("Deleted artwork: %s", content_id)
-            return True
         except asyncio.TimeoutError:
             _LOGGER.warning("Delete artwork timeout: %s", content_id)
+            return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "delete_artwork")
             return False
         except Exception as err:
             _LOGGER.error("Delete artwork error: %s", err)
             return False
+
+        if not result:
+            # No d2d reply: the deletion was never confirmed (C3). Reporting
+            # success evicts the thumbnail cache for artwork still on the TV.
+            _LOGGER.warning(
+                "Delete of artwork %s not confirmed by the TV", content_id
+            )
+            return False
+
+        _LOGGER.debug("Deleted artwork: %s", content_id)
+        return True
 
     async def set_brightness(
         self,
@@ -533,6 +586,10 @@ class ArtModeAPI:
         except asyncio.TimeoutError:
             _LOGGER.warning("Set brightness timeout")
             return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "set_brightness")
+            return False
         except Exception as err:
             _LOGGER.error("Set brightness error: %s", err)
             return False
@@ -560,20 +617,34 @@ class ArtModeAPI:
 
         timeout = timeout or self._config.default_timeout
 
+        matte = compose_matte_id(matte_type, matte_color)
+
         try:
-            matte = f"{matte_type}_{matte_color}" if matte_color else matte_type
-            await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 self._art.change_matte(content_id, matte),
                 timeout=timeout,
             )
-            _LOGGER.debug("Set matte: %s on %s", matte, content_id)
-            return True
         except asyncio.TimeoutError:
             _LOGGER.warning("Set matte timeout")
+            return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "set_matte")
             return False
         except Exception as err:
             _LOGGER.error("Set matte error: %s", err)
             return False
+
+        if not result:
+            # No d2d reply: the matte was never confirmed applied (C3). A TV
+            # that silently ignores an unsupported matte lands here.
+            _LOGGER.warning(
+                "Matte %s on %s not confirmed by the TV", matte, content_id
+            )
+            return False
+
+        _LOGGER.debug("Set matte: %s on %s", matte, content_id)
+        return True
 
     async def set_slideshow(
         self,
@@ -617,6 +688,10 @@ class ArtModeAPI:
         except asyncio.TimeoutError:
             _LOGGER.warning("Set slideshow timeout")
             return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "set_slideshow")
+            return False
         except Exception as err:
             _LOGGER.error("Set slideshow error: %s", err)
             return False
@@ -651,6 +726,10 @@ class ArtModeAPI:
             return True
         except asyncio.TimeoutError:
             _LOGGER.warning("Set favorite timeout")
+            return False
+        except (ConnectionClosed, OSError) as err:
+            self._backoff.record_failure(err)
+            self._report_transport_error(err, "set_favorite")
             return False
         except Exception as err:
             _LOGGER.error("Set favorite error: %s", err)

@@ -60,6 +60,7 @@ from .const import (
     ATTR_LOCAL_DATA_STALE,
     ATTR_MATTE_COLOR,
     ATTR_MATTE_TYPE,
+    compose_matte_id,
     ATTR_SLIDESHOW_DURATION,
     DEFAULT_SLIDESHOW_CATEGORY,
     DEFAULT_SLIDESHOW_DURATION,
@@ -458,9 +459,8 @@ async def _svc_upload_image(
 
     matte = None
     if data.get(ATTR_MATTE_TYPE):
-        color = data.get(ATTR_MATTE_COLOR, "")
-        matte = (
-            f"{data[ATTR_MATTE_TYPE]}_{color}" if color else data[ATTR_MATTE_TYPE]
+        matte = compose_matte_id(
+            data[ATTR_MATTE_TYPE], data.get(ATTR_MATTE_COLOR, "")
         )
 
     result = await coordinator.async_upload_image(
@@ -537,9 +537,13 @@ async def _svc_send_key(
     is genuinely ON it drops the panel into art mode, and only from art (or
     the ambiguous off-or-art STANDBY) does it actually go dark.
     """
-    key = data["key"]
+    # Upper-case FIRST: the prefix test is case-sensitive, so a lowercase
+    # `key_power` used to become `KEY_KEY_POWER` — a key the TV silently
+    # ignores while the transport-level send still reports success, and one
+    # that skipped the KEY_POWER state synthesis below (C11).
+    key = data["key"].upper()
     if not key.startswith("KEY_"):
-        key = f"KEY_{key.upper()}"
+        key = f"KEY_{key}"
 
     event: StateEvent | None = None
     if key == "KEY_POWER":

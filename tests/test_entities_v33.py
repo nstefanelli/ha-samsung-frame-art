@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -343,7 +344,17 @@ class TestAvailabilityMatrix:
         assert art.available is True
 
     def test_media_player_stays_available_without_local_session(self) -> None:
-        """P#2: an unavailable entity is silently skipped by service calls."""
+        """P#2: an unavailable entity is silently skipped by service calls.
+
+        Note what this pins, since it is stronger than it looks (C6): with
+        SmartThings configured, `smartthings_enabled` is a constructor-time
+        constant that nothing ever mutates, so the first operand of
+        `FrameTVEntity.available` is permanently True and the entity can
+        never go unavailable — not for a failed poll, and not for a sustained
+        cloud outage either. That is deliberate, and the CHANGELOG entry that
+        promised an unavailable-after-3-failures behaviour was amended to
+        match the code rather than the code being changed to match it.
+        """
         coordinator = _build_coordinator()
         coordinator._st_enabled = True
         coordinator.last_update_success = False
@@ -1179,3 +1190,185 @@ class TestServiceLifecycle:
         assert await async_unload_entry(hass, _build_entry()) is True
 
         hass.services.async_remove.assert_not_called()
+
+
+# =========================================================================
+# Phase 3 — C5 + C8 + C9 (2026-08-22 review, fixed 2026-08-23)
+# =========================================================================
+
+
+class TestArtModeSwitchColdStart:
+    """C5 — the switch was hidden for the exact scenario it exists for.
+
+    `art_mode_supported` has one writer in the whole integration:
+    `_on_connection_change(connected=True)`. It is never persisted and never
+    derived from cloud or model data, so it is False from process start until
+    the first successful WebSocket connect of the current runtime — and on a
+    panel showing art, that connect can never happen, because the panel drops
+    inbound traffic. The class docstring says availability deliberately does
+    NOT require the local WebSocket; the gate made it require exactly that.
+    """
+
+    def test_switch_is_available_before_the_first_ws_connect(self) -> None:
+        from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
+
+        coordinator = _build_coordinator()
+        coordinator._st_enabled = True
+        # Cold start: nothing has ever connected this runtime.
+        assert coordinator.art_mode_supported is False
+        _force(coordinator, TVPowerState.ART_MODE)
+
+        switch = FrameTVArtModeSwitch(coordinator, coordinator.entry)
+
+        assert switch.available is True
+
+    def test_motion_sensor_still_follows_the_local_session(self) -> None:
+        """The motion sensor's gate was redundant, not load-bearing.
+
+        It is a `FrameTVArtEntity`, so it is already gated on the live art
+        session — the data it reports comes from there.
+        """
+        from samsung_frame_art_v2.binary_sensor import FrameTVMotionSensor
+
+        coordinator = _build_coordinator()
+        coordinator._st_enabled = True
+        _force(coordinator, TVPowerState.ART_MODE)
+        sensor = FrameTVMotionSensor(coordinator, coordinator.entry)
+
+        coordinator._ws_manager.is_connected = False
+        assert sensor.available is False
+
+        coordinator._ws_manager.is_connected = True
+        assert sensor.available is True
+
+
+class TestOptimisticStateDuringTransitions:
+    """C8 — the refresh `turn_on` itself schedules wiped the optimistic value.
+
+    `async_turn_on` awaits `async_request_refresh()` immediately and the
+    default debouncer is immediate, so that refresh can land before the TV
+    has finished switching (Frames take ~2-5s). During ENTERING_ART_MODE the
+    reported state is the previous stable ON, so `art_mode_status` reads OFF
+    and the switch snapped back mid-transition. The chained hazard is what
+    matters: during the blip `_art_mode_toggle_needed(True)` passes again, so
+    a second tap sends another KEY_POWER — which darkens a panel that has
+    just entered art.
+    """
+
+    def test_optimistic_value_survives_its_own_pending_command(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import StateEvent
+        from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
+
+        coordinator = _build_coordinator()
+        _force(coordinator, TVPowerState.ON)
+        switch = FrameTVArtModeSwitch(coordinator, coordinator.entry)
+        switch.async_write_ha_state = MagicMock()
+
+        switch._set_optimistic(True)
+        coordinator._state_machine.process_event(StateEvent.CMD_ENTER_ART_MODE)
+        assert coordinator.pending_command == "enter_art_mode"
+
+        # A refresh that carried no art evidence at all.
+        switch._handle_coordinator_update()
+
+        assert switch.is_on is True
+
+    def test_optimistic_value_clears_once_the_transition_resolves(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import StateEvent
+        from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
+
+        coordinator = _build_coordinator()
+        _force(coordinator, TVPowerState.ON)
+        switch = FrameTVArtModeSwitch(coordinator, coordinator.entry)
+        switch.async_write_ha_state = MagicMock()
+
+        switch._set_optimistic(True)
+        coordinator._state_machine.process_event(StateEvent.CMD_ENTER_ART_MODE)
+        switch._handle_coordinator_update()
+        assert switch.is_on is True
+
+        # The TV answered: transition resolved, real evidence now available.
+        _force(coordinator, TVPowerState.ART_MODE)
+        switch._handle_coordinator_update()
+
+        assert switch._optimistic_state is None
+        assert switch.is_on is True  # now from the coordinator, not optimism
+
+    def test_opposite_pending_command_does_not_protect_the_value(self) -> None:
+        """Only the direction the user asked for is worth holding."""
+        from samsung_frame_art_v2.core.state_machine import StateEvent
+        from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
+
+        coordinator = _build_coordinator()
+        _force(coordinator, TVPowerState.ART_MODE)
+        switch = FrameTVArtModeSwitch(coordinator, coordinator.entry)
+        switch.async_write_ha_state = MagicMock()
+
+        switch._set_optimistic(True)
+        coordinator._state_machine.process_event(StateEvent.CMD_EXIT_ART_MODE)
+
+        switch._handle_coordinator_update()
+
+        assert switch._optimistic_state is None
+
+
+class TestSilentArtModeRefusal:
+    """C9 — a refused command reported success and flipped the switch.
+
+    `async_set_art_mode` is a documented silent no-op whenever
+    `_art_mode_toggle_needed` refuses (any non-WS-confirmed panel: STANDBY,
+    OFF, UNKNOWN), because KEY_POWER at a dark panel would wake it. The
+    switch could not tell "sent" from "refused", so a refused enable still
+    wrote `is_on=True`, and the enter/exit buttons completed cleanly —
+    recording success in an automation trace for an action that did nothing.
+    """
+
+    @pytest.mark.asyncio
+    async def test_refused_toggle_reports_refusal(self) -> None:
+        coordinator = _build_coordinator()
+        _force(coordinator, TVPowerState.STANDBY)
+
+        assert await coordinator.async_set_art_mode(True) is False
+
+    @pytest.mark.asyncio
+    async def test_dispatched_toggle_reports_success(self) -> None:
+        coordinator = _build_coordinator()
+        _force(coordinator, TVPowerState.ON)
+        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
+
+        assert await coordinator.async_set_art_mode(True) is True
+
+    @pytest.mark.asyncio
+    async def test_switch_does_not_flip_on_a_refusal(self) -> None:
+        from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
+
+        coordinator = _build_coordinator()
+        coordinator.async_set_art_mode = AsyncMock(return_value=False)
+        coordinator.async_request_refresh = AsyncMock()
+        _force(coordinator, TVPowerState.STANDBY)
+        switch = FrameTVArtModeSwitch(coordinator, coordinator.entry)
+        switch.async_write_ha_state = MagicMock()
+
+        with pytest.raises(HomeAssistantError):
+            await switch.async_turn_on()
+
+        assert switch._optimistic_state is None
+
+    @pytest.mark.asyncio
+    async def test_button_surfaces_a_refusal(self) -> None:
+        """A trace must not record a successful press for a no-op."""
+        from samsung_frame_art_v2.button import FrameTVButton
+
+        coordinator = _build_coordinator()
+        coordinator.async_set_art_mode = AsyncMock(return_value=False)
+        _force(coordinator, TVPowerState.STANDBY)
+        pressed = FrameTVButton(
+            coordinator,
+            coordinator.entry,
+            "enter_art_mode",
+            "mdi:image-frame",
+            partial(coordinator.async_set_art_mode, True),
+        )
+
+        with pytest.raises(HomeAssistantError):
+            await pressed.async_press()

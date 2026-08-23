@@ -83,11 +83,22 @@ class FrameTVEntity(CoordinatorEntity[SamsungFrameCoordinator]):
         `CommandError` is a `HomeAssistantError` since v3.3, so this is only
         about the message; it stays because the message context ("Set matte
         failed: ...") is what shows up in an automation trace.
+
+        A coordinator command that returns exactly `False` **refused** to act
+        — the art-mode toggle does this whenever KEY_POWER would wake a dark
+        panel instead of switching it into art (C9). That is a deliberate
+        no-op, but it is still a no-op: reporting it as a successful press
+        writes a lie into every automation trace. Commands that return `None`
+        (all of them but the art toggle) are unaffected.
         """
         try:
-            await coro
+            result = await coro
         except CommandError as err:
             raise HomeAssistantError(str(err)) from err
+        if result is False:
+            raise HomeAssistantError(
+                "The TV refused the command; see the log for the reason"
+            )
 
 
 class FrameTVArtEntity(FrameTVEntity):

@@ -66,11 +66,6 @@ class FrameTVMotionSensor(FrameTVArtEntity, BinarySensorEntity):
         return sensitivity is not None and sensitivity != "off"
 
     @property
-    def available(self) -> bool:
-        """Available while the art API can report the setting."""
-        return super().available and self.coordinator.art_mode_supported
-
-    @property
     def extra_state_attributes(self) -> dict:
         """Return the configured sensitivity."""
         return {"sensitivity": self.coordinator.motion_sensitivity}

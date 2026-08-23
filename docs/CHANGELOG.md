@@ -50,12 +50,135 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   begins, and while transitional **all** evidence must carry an `observed_at`
   newer than that instant.
 
+- **`select_artwork`, `delete_artwork` and `set_matte` reported success with
+  zero TV confirmation (C3).** The vendored `select_image`, `delete` /
+  `delete_list` and `change_matte` discarded the d2d reply, and
+  `wait_for_response` turns a no-reply into a silent `None` after its
+  internal 2s timeout — so the wrapper saw no exception and returned True.
+  v3.3.0 fixed exactly this class for `set_photo_filter`; these three were
+  the stragglers. A delete of an already-purged content id, or any command to
+  a panel replying slower than 2s (routine in art standby), now fails
+  honestly instead of evicting the thumbnail cache for artwork still on the
+  TV. Both layers check, as `set_photo_filter` does.
+
+- **`matte_type: "none"` composed to the invalid matte id `"none_neutral"`,
+  so removing a matte could never work (C4).** `"none"` is a first-class
+  entry in `MATTE_TYPES`, offered by the matte-type select and reported back
+  by it, and the vendored contract is explicit that bare `"none"` is the
+  no-matte value — but `matte_color` defaults to `"neutral"` at the service
+  handler, the coordinator *and* the api, so bare `"none"` was unreachable
+  through either the service or the select. Every composition site now goes
+  through one `compose_matte_id()` helper.
+
+- **The art-mode switch was unavailable after a restart into art mode (C5) —
+  the exact scenario its own docstring says it exists for.** Availability
+  also required `coordinator.art_mode_supported`, whose single writer is the
+  WebSocket connect callback: it is False from process start until the first
+  successful connect of the current runtime, and a panel showing art drops
+  inbound traffic, so on the bedroom LS03B that connect can never happen. The
+  switch sat `unavailable` until the TV was next fully powered on, and
+  automations using it were silently skipped. The gate is gone from the
+  switch and from the (already art-gated, therefore redundant) motion sensor;
+  the command layer still refuses a toggle that would wake a dark panel.
+
+- **The optimistic switch value was wiped by the very refresh `turn_on`
+  schedules (C8).** `async_turn_on` awaits `async_request_refresh()`
+  immediately and the default debouncer is immediate, so that refresh can
+  land before the TV finishes switching (~2-5s on a Frame). During
+  ENTERING_ART_MODE the reported state is the previous stable ON, so
+  `art_mode_status` reads OFF and the toggle snapped back mid-transition. The
+  chained hazard is the reason this matters: during the blip
+  `_art_mode_toggle_needed(True)` passes again, so a second tap sends another
+  KEY_POWER — which **darkens** a panel that has just entered art. The
+  optimistic value now survives exactly as long as the pending command it
+  represents.
+
+- **A refused art-mode command was reported as a success (C9).**
+  `async_set_art_mode` is a documented silent no-op whenever the panel is not
+  confirmed fully on — correct, since KEY_POWER would wake a dark TV — but
+  the switch could not tell "sent" from "refused", so a refused enable still
+  wrote `is_on=True`, and the enter/exit buttons completed cleanly, recording
+  success in automation traces for an action that did nothing. It now returns
+  a bool, and any entity command that returns exactly `False` raises
+  `HomeAssistantError`.
+
+- **A SmartThings entry that does not own the TV could be persisted forever
+  (C7).** When the stored entry was unusable and no loaded candidate listed
+  the device, the fallback picked the first loaded entry — an account its own
+  warning says does not contain the TV — and setup wrote that id into config
+  data before any device-presence validation. The stored-entry path only ever
+  checked usability, never ownership, so the correct account was never
+  re-preferred even after its reauth was fixed; only delete-and-re-add
+  recovered. An ownerless fallback is now used for the session but never
+  written down, and a stored entry that lacks the device yields to one that
+  has it.
+
+- **Re-configuring SmartThings at runtime stranded the coordinator until a
+  restart (C15).** Deleting and re-adding the SmartThings integration left us
+  bound to the removed entry id; token resolution and the runtime_data
+  fallback both resolve it, and `_request` deliberately returns `None` rather
+  than raising `AuthenticationError`, so not even a reauth Repairs issue
+  fired. The heal ran only at setup. Each poll now checks the binding and, if
+  and only if another loaded account owns the device, reloads this
+  integration onto it.
+
+- **`artwork_count` reported a confident `0` whenever the art WebSocket was
+  down (C10)** — an *available* MEASUREMENT sensor writing a wrong number to
+  long-term statistics, which is the live symptom during the living-room
+  pairing breakage. It reports unknown without a session; `0` is still
+  reported when the gallery can actually be seen and is empty.
+
+- **A lowercase `send_key` value was mangled into `KEY_KEY_*` (C11).** The
+  prefix test was case-sensitive and the schema is bare `cv.string`, so
+  `key_power` became `KEY_KEY_POWER`: the TV ignores the unknown key while
+  the transport-level send still reports success, and the mangled key also
+  skipped the KEY_POWER state-synthesis block.
+
+- **`artwork_changed` was dropped, not deferred, when the WebSocket push
+  arrived during a transition (C12).** `_fire_trigger_event` returns silently
+  while transitional, but the handler advanced the trigger baseline anyway —
+  so the poll-side detector then saw no delta and never fired either. The
+  baseline now advances only when the trigger actually fired.
+
+- **Most art operations swallowed transport errors (C13),** contradicting the
+  invariant `_report_transport_error`'s own docstring establishes. Only three
+  methods had the dedicated `(ConnectionClosed, OSError)` branch; the other
+  twelve let those fall into generic logging, leaving a dead art channel
+  invisible to the manager. The persistent case is a send-side `OSError` on a
+  socket whose read side stays healthy, which the keepalive monitor never
+  reaps.
+
+- **`close()` cancelled pending art futures (C14)** — the exact pattern the
+  fork's own displaced-waiter patch exists to avoid. A waiter parked in
+  `wait_for_response` receives `CancelledError`, a `BaseException` caught by
+  neither that method's `except TimeoutError` nor `ArtModeAPI`'s
+  `except Exception`, so it tore out of the service handler as raw task
+  cancellation instead of the clean `CommandError` every other failure path
+  produces. Triggered by anything that disconnects mid-request — including an
+  ordinary poll classifying the panel confirmed-OFF. Pending futures now get
+  `TimeoutError`, with the retrieved-marker callback.
+
+- **`RateLimiter` treated a freshly booted host as "just called" (C16).**
+  `_last_call = 0` is indistinguishable from a real call when
+  `time.monotonic()` starts near zero, and `acquire()` sleeps the window out
+  rather than skipping it — so the first SmartThings status read could sleep
+  up to 10s. Same bug class already root-caused for
+  `_last_mac_discovery_attempt`. The sentinel is now `None`.
+
 ### Changed
 
 - Diagnostics gained `art_panel_confirmed`, `art_confirmed_at` and
   `transition_started_at`. The v3.3.1 field investigation depended on
   `power_source_of_truth` being visible in diagnostics; the signals the guard
   and the ordering gate actually run on need to be visible too.
+
+- `FrameTVEntity._async_command` now raises `HomeAssistantError` when a
+  coordinator command returns exactly `False`. Every command it routes except
+  the art toggle returns `None`, which is unaffected.
+
+- The SmartThings entry-ownership helpers moved to `core/st_entry.py` so the
+  coordinator can re-run the same resolution the setup path uses (C15),
+  rather than growing a second copy of the rules.
 
 - `test_power_on_from_cached_art_sends_real_power_on` and
   `test_power_on_from_confirmed_art_still_exits_art_mode` are replaced. Both
@@ -155,8 +278,26 @@ converged on five headline root causes, all fixed in this release:
   no runtime data, no WebSocket). Refusal-to-probe, in-flight commands, and
   unavailable art data are now successful updates carrying
   `local_data_stale` / `pending_command` attributes instead of flipping the
-  entity `unavailable`. A known-OFF entity tolerates up to 3 consecutive
-  transient SmartThings failures before it will report unavailable.
+  entity `unavailable`. The `ST_UNREADABLE_GRACE_POLLS = 3` grace period
+  governs how long a known-OFF TV keeps publishing its last confirmed state
+  before the coordinator starts raising `UpdateFailed`.
+
+  > **Corrected 2026-08-23 (C6).** This entry originally read "a known-OFF
+  > entity tolerates up to 3 consecutive transient SmartThings failures
+  > before it will report unavailable", which describes behaviour that
+  > cannot happen. `FrameTVEntity.available` returns
+  > `smartthings_enabled or last_update_success`, and `smartthings_enabled`
+  > is a constructor-time constant that nothing mutates — so for any TV with
+  > SmartThings configured (both production TVs) entities stay **available
+  > regardless of `UpdateFailed`**, and the grace period only decides when
+  > `UpdateFailed` starts being raised, never when an entity goes
+  > unavailable. Keeping entities alive on cloud truth is the intended
+  > design (P#2: Home Assistant silently skips service calls to unavailable
+  > entities, so a TV you cannot read is also a TV you cannot recover). The
+  > promise, not the behaviour, was wrong. Practical consequence worth
+  > knowing: the usual `== 'unavailable'` dead-integration watchdog will not
+  > fire for this integration — watch `last_update_success`, the
+  > `local_data_stale` attribute, or the no-evidence Repairs issue instead.
 
 ### Changed — identity, transport, and connections
 

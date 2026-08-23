@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -31,102 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 # 2: identity re-rooted from the TV's IP onto the SmartThings device id (D4).
 CONFIG_ENTRY_VERSION = 2
 
-SMARTTHINGS_DOMAIN = "smartthings"
-
-
-def _get_smartthings_entry(hass: HomeAssistant, st_entry_id: str) -> ConfigEntry | None:
-    """Get the SmartThings config entry by ID."""
-    return hass.config_entries.async_get_entry(st_entry_id)
-
-
-def _is_usable_st_entry(entry: ConfigEntry) -> bool:
-    """A SmartThings entry we can actually read devices out of."""
-    return (
-        entry.state is ConfigEntryState.LOADED
-        and getattr(entry, "runtime_data", None) is not None
-    )
-
-
-def _st_entry_has_device(entry: ConfigEntry, device_id: str | None) -> bool:
-    """Whether this SmartThings account actually contains our TV."""
-    if not device_id:
-        return False
-    devices = getattr(entry.runtime_data, "devices", None)
-    try:
-        return device_id in devices
-    except TypeError:
-        return False
-
-
-def _get_smartthings_data(
-    hass: HomeAssistant, st_entry_id: str, device_id: str | None = None
-):
-    """Get the SmartThings runtime_data from the built-in integration.
-
-    Returns (st_data, actual_entry_id) tuple, where actual_entry_id is the
-    entry ID that was actually used (may differ from st_entry_id if fallback
-    was triggered after SmartThings was re-configured). The caller persists
-    that id, so the fallback runs once instead of on every restart (S#2a).
-
-    st_data contains:
-    - devices: dict of device_id -> FullDevice
-    - client: SmartThings API client (handles OAuth automatically)
-    - scenes: dict of scenes
-    - rooms: dict of rooms
-    """
-    st_entry = _get_smartthings_entry(hass, st_entry_id)
-    # The stored entry EXISTING is not enough — an unloaded or re-added entry
-    # has no runtime_data, and the old code only fell back when it was
-    # missing entirely (S#2b).
-    if st_entry is not None and not _is_usable_st_entry(st_entry):
-        _LOGGER.warning(
-            "SmartThings config entry %s is not loaded; searching for another",
-            st_entry_id,
-        )
-        st_entry = None
-    if st_entry is None:
-        candidates = [
-            entry
-            for entry in hass.config_entries.async_entries(SMARTTHINGS_DOMAIN)
-            if _is_usable_st_entry(entry)
-        ]
-        # Prefer the account that actually owns this device: picking the first
-        # loaded entry binds the TV to the wrong account when several
-        # SmartThings locations are configured (S#2c).
-        for entry in candidates:
-            if _st_entry_has_device(entry, device_id):
-                st_entry = entry
-                _LOGGER.warning(
-                    "Falling back to SmartThings entry %s (%s) — it owns "
-                    "device %s",
-                    entry.entry_id,
-                    entry.title,
-                    device_id,
-                )
-                break
-        else:
-            if candidates:
-                st_entry = candidates[0]
-                _LOGGER.warning(
-                    "Falling back to SmartThings entry %s (%s); no loaded "
-                    "entry lists device %s",
-                    st_entry.entry_id,
-                    st_entry.title,
-                    device_id,
-                )
-    if not st_entry:
-        _LOGGER.error("No loaded SmartThings config entry found")
-        return None, None
-
-    st_data = st_entry.runtime_data
-
-    # Verify it has the expected structure
-    if not hasattr(st_data, 'devices') or not hasattr(st_data, 'client'):
-        _LOGGER.error("SmartThings runtime_data missing devices or client")
-        return None, None
-
-    return st_data, st_entry.entry_id
-
+from .core.st_entry import _get_smartthings_data
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate a config entry to the current version.
@@ -264,7 +169,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Get the SmartThings runtime_data from the built-in integration.
     # actual_st_entry_id may differ from st_entry_id if SmartThings was re-configured.
-    st_data, actual_st_entry_id = _get_smartthings_data(
+    st_data, actual_st_entry_id, st_entry_owns_device = _get_smartthings_data(
         hass, st_entry_id, entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
     )
     if not st_data:
@@ -273,7 +178,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "Make sure it's configured and loaded."
         )
 
-    if actual_st_entry_id != st_entry_id:
+    if actual_st_entry_id != st_entry_id and st_entry_owns_device:
         # Heal the stored id (S#2a). Safe here: our update listener is only
         # registered at the END of this function, so this write cannot
         # trigger the reload-mid-setup that `_async_discover_mac` guards
@@ -287,6 +192,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.config_entries.async_update_entry(
             entry,
             data={**entry.data, CONF_SMARTTHINGS_ENTRY_ID: actual_st_entry_id},
+        )
+    elif actual_st_entry_id != st_entry_id:
+        # C7: this account provably does not contain the TV — its own warning
+        # above says so. Use it for this session, but do NOT write it down:
+        # the stored-entry path would accept it on every future restart, and
+        # the account that does own the TV (typically stuck in reauth at boot)
+        # would never be preferred again. Leaving the stored id stale makes
+        # the search re-run next restart, which is exactly what we want.
+        _LOGGER.warning(
+            "Not persisting SmartThings entry id %s: it does not list device "
+            "%s. Using it for this session only; the search will re-run at "
+            "the next restart.",
+            actual_st_entry_id,
+            entry.data.get(CONF_SMARTTHINGS_DEVICE_ID),
         )
 
     _LOGGER.debug("Got SmartThings data from built-in integration (devices: %d)", len(st_data.devices))

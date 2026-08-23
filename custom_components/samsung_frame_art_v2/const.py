@@ -246,6 +246,22 @@ MATTE_COLORS = ["black", "neutral", "antique", "warm", "polar", "sand",
                 "seafoam", "sage", "burgundy", "navy", "apricot",
                 "byzantine", "lavender", "redorange", "skyblue", "turquoise"]
 
+# The TV's matte vocabulary is `type_color`, with one exception the vendored
+# contract is explicit about: "none" is the bare no-matte value and takes no
+# colour. Because `matte_color` defaults to "neutral" at every layer — the
+# service handler, the coordinator and the api — composing it naively made
+# the advertised "none" option compose to the invalid id "none_neutral", so
+# removing a matte could never work (C4). Every composition site goes through
+# here.
+MATTE_TYPE_NONE = "none"
+
+
+def compose_matte_id(matte_type: str, matte_color: str | None) -> str:
+    """Build the TV's `matte_id` from a type and an optional colour."""
+    if matte_type == MATTE_TYPE_NONE or not matte_color:
+        return matte_type
+    return f"{matte_type}_{matte_color}"
+
 PHOTO_FILTERS = ["none", "ink", "mono", "watercolor", "oil",
                  "cgrain", "sand", "sketch", "poster"]
 
