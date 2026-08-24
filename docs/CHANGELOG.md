@@ -6,15 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Known issue — art mode cannot be entered when the art channel is down (C18)
+
+**Discovered live 2026-08-23, after v3.4.1 shipped. This is a regression from
+v3.3, not from v3.4.x.**
+
+`WebSocketManager.send_key()` is gated on `_is_connected`, and since the v3.3
+connection-lifecycle hardening `_is_connected` is only published when **both**
+the `samsung.remote.control` and `com.samsung.art-app` recv loops are alive:
+
+```python
+recv_loops = (self._remote._recv_loop, self._art._recv_loop)
+if any(loop is None or loop.done() for loop in recv_loops):
+    raise ConnectionError("WebSocket recv loop ended during setup")
+self._is_connected = True
+```
+
+Before v3.3 the connect simply slept one second and published
+`_is_connected = True` without requiring the art channel.
+
+The consequence: **KEY_POWER is what puts a Frame into art mode, and it only
+needs the remote channel — but a failed art channel now disables it.** On a TV
+whose art channel is unavailable while it sits on a normal input (observed on
+a 2025 Frame Pro, `QN65LS03FWFXZA` / `25_RSM_FTV`), this is a chicken-and-egg:
+Home Assistant can never enter art mode, because doing so requires a channel
+that only works once art mode is already active. Older models (LS03B) are
+unaffected — their art channel connects on any input.
+
+Observed: repeated `Cannot send key KEY_POWER: not connected` while the remote
+channel had connected fine and the art channel timed out at exactly its 15 s
+`connect_timeout`. Putting the TV into art mode with the physical remote made
+the full connect succeed immediately (42 artworks read).
+
+**Fix direction:** publish remote-channel usability independently of the art
+channel — `send_key` needs a live *remote* transport, not a both-channel
+connect. The 2026-07-05 session-slot reasoning that motivated the strict gate
+applies to the art client; it should not disable the remote one.
+
+**This also corrects the label on the v3.4.1 performance measurement below.**
+The 16.3-16.5 s refreshes were attributed to "a TV whose pairing is pending".
+The pairing was fine — the remote channel was connecting and the TV issued
+tokens normally. It was the **art channel** failing. The timings are unchanged
+and still valid; only the cause was misdiagnosed.
+
 ## [3.4.1] - 2026-08-23
 
 First release driven by measurement rather than by code reading. The
 performance lane was finally sampled on live hardware (both TVs powered on
 and back off under debug logging); results in the repo this was extracted
 from. Headline: a refresh costs 0.04-0.18 s in standby and **0.39 s on a
-powered TV with a healthy WebSocket** — but **16.3-16.5 s on a TV whose
-pairing is pending**, because the art socket eats its full 15 s
-`connect_timeout` on every attempt. The powered path is not slow; the doomed
+powered TV with a healthy WebSocket** — but **16.3-16.5 s when the art channel
+is unavailable**, because the art socket eats its full 15 s `connect_timeout`
+on every attempt. (Originally written up as "pairing pending"; corrected
+2026-08-23 — see the Unreleased section. The pairing was fine; the art channel
+was not. The timings are unaffected.) The powered path is not slow; the doomed
 handshake is the entire cost.
 
 ### Fixed
