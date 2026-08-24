@@ -1802,7 +1802,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 # Command failed - the TV is still in art mode; fall through
                 # to the WebSocket KEY_POWER path instead of claiming success.
 
-            if self._ws_manager.is_connected:
+            # remote_connected, not is_connected: KEY_POWER needs only the
+            # remote channel, which can be alive while the art channel — and
+            # therefore the full session — is down (C18).
+            if self._ws_manager.remote_connected:
                 if await self._ws_manager.send_key("KEY_POWER"):
                     self._state_machine.process_event(StateEvent.CMD_POWER_ON)
                     await asyncio.sleep(1)
@@ -1907,15 +1910,17 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 return
             _LOGGER.warning("SmartThings power off failed, trying KEY_POWER")
 
-        # Fallback to KEY_POWER — only when connected AND the TV is
-        # POSITIVELY confirmed fully on, which is the one state where
-        # KEY_POWER drops the panel instead of lighting it up (W#9).
+        # Fallback to KEY_POWER — only when the remote channel is usable
+        # (C18: that channel is all a key needs, and it can outlive the art
+        # channel) AND the TV is POSITIVELY confirmed fully on, which is the
+        # one state where KEY_POWER drops the panel instead of lighting it
+        # up (W#9).
         #
         # The guard is positive on purpose: `art_mode_status` is UNAVAILABLE
         # for OFF / STANDBY / UNKNOWN, so "not ON" silently included the
         # ambiguous off-or-art STANDBY — and if that panel is actually
         # showing art, KEY_POWER turns the TV fully ON. That is the 3am wake.
-        if self._ws_manager.is_connected:
+        if self._ws_manager.remote_connected:
             if self.art_mode_status != ArtModeStatus.OFF:
                 _LOGGER.warning(
                     "Skipping KEY_POWER power-off for %s: the panel is not "
@@ -2273,7 +2278,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         if self._is_muted == mute:
             return  # Already in the requested state; a toggle would undo it
-        if self._ws_manager.is_connected:
+        if self._ws_manager.remote_connected:
             if await self._ws_manager.send_key("KEY_MUTE"):
                 self._is_muted = mute
                 return

@@ -133,6 +133,10 @@ class WebSocketManager:
 
         # State tracking
         self._is_connected = False
+        # The remote channel alone (C18): KEY_POWER — the key that ENTERS
+        # art mode — needs only samsung.remote.control, so its usability is
+        # published independently of the art channel.
+        self._remote_connected = False
         # Consecutive handshake rejections; reset by a successful connect.
         self._pairing_failure_streak = 0
 
@@ -152,6 +156,17 @@ class WebSocketManager:
     def is_connected(self) -> bool:
         """Check if WebSocket is connected."""
         return self._is_connected
+
+    @property
+    def remote_connected(self) -> bool:
+        """Is the remote-control channel usable on its own (C18)?
+
+        True whenever the samsung.remote.control handshake completed and its
+        recv loop has not been seen dead — including in the degraded state
+        where the art channel failed and `is_connected` stays False. Key
+        commands (KEY_POWER enters art mode) need only this channel.
+        """
+        return self._remote_connected
 
     @property
     def remote(self) -> SamsungTVWSAsyncRemote | None:
@@ -207,6 +222,10 @@ class WebSocketManager:
             # _async_disconnect, not disconnect(): the lock is already held.
             await self._async_disconnect(notify=True)
 
+        # Phase 1 — the remote-control channel. A handshake failure here
+        # (unauthorized, unreachable, user never accepted the pairing prompt)
+        # propagates to this try block instead of dying silently inside a
+        # task, and is a full connect failure.
         try:
             # Create clients in executor to avoid blocking
             self._remote, self._art = await self._hass.async_add_executor_job(
@@ -217,13 +236,45 @@ class WebSocketManager:
             if self._art and self._on_art_event:
                 self._art.set_callback("_all_events", self._handle_art_event)
 
-            # Open both connections here so handshake failures (unauthorized,
-            # unreachable, user never accepted the pairing prompt) propagate
-            # to this try block instead of dying silently inside a task.
             await asyncio.wait_for(
                 self._remote.start_listening(),
                 timeout=self._config.connect_timeout,
             )
+            # The recv loop must be alive before the channel counts as
+            # usable. A loop can fail immediately after the handshake.
+            remote_loop = getattr(self._remote, "_recv_loop", None)
+            if remote_loop is None or remote_loop.done():
+                raise ConnectionError("WebSocket recv loop ended during setup")
+
+            # The remote channel is usable on its own: KEY_POWER — the key
+            # that ENTERS art mode — needs only this channel, so its
+            # usability must not depend on the art channel below (C18).
+            # Monitor its recv loop from here on.
+            self._remote_connected = True
+            self._remote_task = asyncio.create_task(
+                self._remote_listen_loop(),
+                name=f"ws_remote_{self._config.host}",
+            )
+
+        except asyncio.CancelledError:
+            # except Exception doesn't catch cancellation — without this, a
+            # cancelled connect() leaks a live, unmonitored remote connection
+            # (TV session slots are scarce; see CLAUDE.md 2026-07-05).
+            await self._async_disconnect(notify=True)
+            raise
+        except Exception as err:
+            self._record_connect_failure(err)
+            await self._async_disconnect(notify=True)
+            return False
+
+        # Phase 2 — the art channel. On a 2025 Frame Pro this channel can be
+        # unconnectable while the TV sits on a regular input, so a failure
+        # here degrades to "remote usable, session not connected" instead of
+        # discarding the working remote channel (C18). `_is_connected` stays
+        # False in that case: art-data freshness and art-entity availability
+        # keep treating the session as down, and the backoff keeps pacing
+        # full-connect retries (which is also what notices art recovery).
+        try:
             await asyncio.wait_for(
                 self._art.start_listening(),
                 timeout=self._config.connect_timeout,
@@ -240,12 +291,8 @@ class WebSocketManager:
 
             self._is_connected = True
 
-            # Connections are established; monitor their recv loops to
-            # detect connection death.
-            self._remote_task = asyncio.create_task(
-                self._remote_listen_loop(),
-                name=f"ws_remote_{self._config.host}",
-            )
+            # The art connection is established; monitor its recv loop to
+            # detect connection death (the remote monitor already runs).
             self._art_task = asyncio.create_task(
                 self._art_listen_loop(),
                 name=f"ws_art_{self._config.host}",
@@ -269,52 +316,79 @@ class WebSocketManager:
             ):
                 raise ConnectionError("WebSocket recv loop ended during setup")
 
-            self._backoff.record_success()
-            # The TV accepted us, so whatever pairing problem there was is
-            # over; the coordinator clears the Repairs issue off the
-            # connection-change callback below.
-            self._pairing_failure_streak = 0
-
-            if self._on_connection_change:
-                try:
-                    self._on_connection_change(True)
-                except Exception as err:
-                    _LOGGER.error("Error in connection change callback: %s", err)
-
-            _LOGGER.info(
-                "WebSocket connected to %s:%d",
-                self._config.host,
-                self._config.port,
-            )
-            return True
-
         except asyncio.CancelledError:
-            # except Exception below doesn't catch cancellation — without
-            # this, a connect() cancelled between the two start_listening
-            # calls leaks a live, unmonitored remote connection (TV session
-            # slots are scarce; see CLAUDE.md 2026-07-05).
             await self._async_disconnect(notify=True)
             raise
         except Exception as err:
-            delay = self._backoff.record_failure(err)
-            _LOGGER.warning(
-                "WebSocket connection to %s failed: %s: %s (backoff: %.1fs)",
-                self._config.host,
-                type(err).__name__,
-                err,
-                delay,
+            self._record_connect_failure(err)
+            remote_loop = (
+                getattr(self._remote, "_recv_loop", None) if self._remote else None
             )
-            if _is_pairing_failure(err):
-                self._pairing_failure_streak += 1
-                if self._on_pairing_failure:
+            if (
+                self._remote_connected
+                and remote_loop is not None
+                and not remote_loop.done()
+            ):
+                # Degraded mode: close only the art client. The next
+                # successful full connect (or any disconnect) replaces the
+                # kept remote session wholesale.
+                _LOGGER.warning(
+                    "Art channel to %s failed (%s: %s); keeping the remote "
+                    "channel usable for key commands",
+                    self._config.host,
+                    type(err).__name__,
+                    err,
+                )
+                if self._art:
                     try:
-                        self._on_pairing_failure(self._pairing_failure_streak)
-                    except Exception as callback_err:  # noqa: BLE001
-                        _LOGGER.error(
-                            "Error in pairing failure callback: %s", callback_err
+                        await self._art.close()
+                    except Exception as close_err:
+                        _LOGGER.debug(
+                            "Error closing art connection: %s", close_err
                         )
+                    self._art = None
+                return False
             await self._async_disconnect(notify=True)
             return False
+
+        self._backoff.record_success()
+        # The TV accepted us, so whatever pairing problem there was is
+        # over; the coordinator clears the Repairs issue off the
+        # connection-change callback below.
+        self._pairing_failure_streak = 0
+
+        if self._on_connection_change:
+            try:
+                self._on_connection_change(True)
+            except Exception as err:
+                _LOGGER.error("Error in connection change callback: %s", err)
+
+        _LOGGER.info(
+            "WebSocket connected to %s:%d",
+            self._config.host,
+            self._config.port,
+        )
+        return True
+
+    def _record_connect_failure(self, err: BaseException) -> None:
+        """Backoff + pairing-streak bookkeeping shared by both connect phases."""
+        delay = self._backoff.record_failure(err)
+        _LOGGER.warning(
+            "WebSocket connection to %s failed: %s: %s (backoff: %.1fs)",
+            self._config.host,
+            type(err).__name__,
+            err,
+            delay,
+        )
+        if _is_pairing_failure(err):
+            self._pairing_failure_streak += 1
+            if self._on_pairing_failure:
+                try:
+                    self._on_pairing_failure(self._pairing_failure_streak)
+                except Exception as callback_err:  # noqa: BLE001
+                    _LOGGER.error(
+                        "Error in pairing failure callback: %s", callback_err
+                    )
 
     def _create_clients(self) -> tuple[SamsungTVWSAsyncRemote, SamsungTVAsyncArt]:
         """Create WebSocket client instances (runs in executor).
@@ -375,10 +449,11 @@ class WebSocketManager:
 
     async def _async_disconnect(self, *, notify: bool = True) -> None:
         """Teardown body. Caller MUST hold _connect_lock."""
-        # Flip the flag first so the monitor tasks' _mark_dead no-ops when
+        # Flip the flags first so the monitor tasks' _mark_dead no-ops when
         # the recv loops exit during this teardown.
         was_connected = self._is_connected
         self._is_connected = False
+        self._remote_connected = False
 
         # Close connections BEFORE touching the monitor tasks: closing ends
         # the clients' internal recv loops cleanly. Cancelling the monitors
@@ -447,8 +522,12 @@ class WebSocketManager:
         the session-slot exhaustion class fixed for the art client in
         2026-07-05. Gate on the live transport state as well, and correct the
         stale flag when they disagree.
+
+        The flag gated on is `_remote_connected`, not `_is_connected`: key
+        commands need only the remote channel, and a dead art channel must
+        not disable KEY_POWER (C18).
         """
-        if self._remote is None or not self._is_connected:
+        if self._remote is None or not self._remote_connected:
             _LOGGER.warning("Cannot %s: not connected", what)
             return False
         if not self._remote.is_alive():
@@ -596,11 +675,15 @@ class WebSocketManager:
         This ensures we don't sit with _is_connected=True for up to 30 minutes
         waiting for the staleness check to trigger a reconnect.
         """
-        if not self._is_connected:
+        if not self._is_connected and not self._remote_connected:
             return
+        was_connected = self._is_connected
         _LOGGER.warning("WebSocket connection to %s died: %s", self._config.host, reason)
         self._is_connected = False
-        if self._on_connection_change:
+        self._remote_connected = False
+        # In degraded (remote-only) mode no connection was ever announced,
+        # so there is nothing to notify down either.
+        if was_connected and self._on_connection_change:
             try:
                 self._on_connection_change(False)
             except Exception as err:
@@ -629,6 +712,7 @@ class WebSocketManager:
             "host": self._config.host,
             "port": self._config.port,
             "is_connected": self._is_connected,
+            "remote_connected": self._remote_connected,
             "backoff_active": self._backoff.is_in_backoff,
             "backoff_remaining": round(self._backoff.remaining_backoff, 1),
             "consecutive_failures": self._backoff.failure_count,

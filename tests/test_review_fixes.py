@@ -193,6 +193,8 @@ class TestPowerOffRevert:
         coordinator._st_client.power_off = AsyncMock(return_value=False)
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = False
+        # C18: the KEY_POWER fallback now gates on the remote channel.
+        coordinator._ws_manager.remote_connected = False
         coordinator.async_set_updated_data = MagicMock()
 
         with pytest.raises(CommandError):

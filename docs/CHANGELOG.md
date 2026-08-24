@@ -6,42 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Known issue — art mode cannot be entered when the art channel is down (C18)
+## [3.4.2] - 2026-08-24
 
-**Discovered live 2026-08-23, after v3.4.1 shipped. This is a regression from
-v3.3, not from v3.4.x.**
+### Fixed — a dead art channel no longer disables KEY_POWER (C18)
 
-`WebSocketManager.send_key()` is gated on `_is_connected`, and since the v3.3
-connection-lifecycle hardening `_is_connected` is only published when **both**
-the `samsung.remote.control` and `com.samsung.art-app` recv loops are alive:
+**A v3.3 regression, found live 2026-08-23 on a 2025 Frame Pro
+(`QN65LS03FWFXZA` / `25_RSM_FTV`).** Since the v3.3 connection-lifecycle
+hardening, `_is_connected` was only published when **both** the
+`samsung.remote.control` and `com.samsung.art-app` recv loops were alive, and
+`send_key()` was gated on it. KEY_POWER — the key that *enters* art mode —
+needs only the remote channel, so a failed art channel threw away a perfectly
+working remote channel and made art mode unreachable from Home Assistant. On
+the Frame Pro the art channel was observed failing its handshake (full 15 s
+`connect_timeout`, repeatedly) while the TV sat on a normal input, which made
+this a chicken-and-egg; the LS03B was unaffected on identical code. Whether
+the Frame Pro's art channel inherently only answers while the art app is
+active remains **unconfirmed** — one observation contradicts it — but the fix
+does not depend on that: a failed art channel must not disable KEY_POWER
+regardless of why it failed.
 
-```python
-recv_loops = (self._remote._recv_loop, self._art._recv_loop)
-if any(loop is None or loop.done() for loop in recv_loops):
-    raise ConnectionError("WebSocket recv loop ended during setup")
-self._is_connected = True
-```
+The change:
 
-Before v3.3 the connect simply slept one second and published
-`_is_connected = True` without requiring the art channel.
+- `_async_connect()` now runs in two phases. The remote channel connects
+  first and, once its recv loop is alive, publishes a new
+  **`remote_connected`** signal and starts its monitor task. An art-channel
+  failure after that point degrades to "remote usable, session not
+  connected": the art client alone is closed, the working remote channel and
+  its monitor are kept, and `connect()` still returns `False`.
+- `send_key()` / `run_app()` gate on `remote_connected` (plus the existing
+  live-transport `is_alive()` check) instead of `_is_connected`.
+- `is_connected` semantics are **unchanged**: it still means "full session,
+  both channels", and still gates art-data freshness, art-entity
+  availability, and the poll path's local I/O authorization. A remote-only
+  session never reports connected and never announces a
+  connection-change(True).
+- Backoff behavior is unchanged: an art-channel failure still records a
+  connect failure, so full-connect retries stay paced (and remain what
+  notices art-channel recovery). A backoff-blocked retry no longer tears
+  down the surviving remote channel.
+- The remote-channel death path clears `remote_connected` (via `_mark_dead`,
+  which now also handles the degraded state), and every teardown clears it.
+- Coordinator fallbacks that only need a key — the power-off KEY_POWER
+  fallback, the exit-art-mode KEY_POWER fallback, and the KEY_MUTE fallback —
+  now gate on `remote_connected` instead of the full session. All their
+  power-safety guards (W#9's positive confirmed-fully-on check, etc.) are
+  untouched.
+- `get_stats()` (and therefore diagnostics) reports `remote_connected`.
 
-The consequence: **KEY_POWER is what puts a Frame into art mode, and it only
-needs the remote channel — but a failed art channel now disables it.** On a TV
-whose art channel is unavailable while it sits on a normal input (observed on
-a 2025 Frame Pro, `QN65LS03FWFXZA` / `25_RSM_FTV`), this is a chicken-and-egg:
-Home Assistant can never enter art mode, because doing so requires a channel
-that only works once art mode is already active. Older models (LS03B) are
-unaffected — their art channel connects on any input.
-
-Observed: repeated `Cannot send key KEY_POWER: not connected` while the remote
-channel had connected fine and the art channel timed out at exactly its 15 s
-`connect_timeout`. Putting the TV into art mode with the physical remote made
-the full connect succeed immediately (42 artworks read).
-
-**Fix direction:** publish remote-channel usability independently of the art
-channel — `send_key` needs a live *remote* transport, not a both-channel
-connect. The 2026-07-05 session-slot reasoning that motivated the strict gate
-applies to the art client; it should not disable the remote one.
+Regression coverage: `TestC18RemoteChannelSurvivesArtFailure` (websocket
+manager, 8 tests) and `TestC18RemoteChannelFallbacks` (coordinator). 449
+tests total.
 
 **This also corrects the label on the v3.4.1 performance measurement below.**
 The 16.3-16.5 s refreshes were attributed to "a TV whose pairing is pending".

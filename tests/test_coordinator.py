@@ -144,3 +144,34 @@ class TestRepoMetadata:
             / "strings.json"
         )
         assert strings_path.exists()
+
+
+class TestC18RemoteChannelFallbacks:
+    """C18: KEY_* fallbacks gate on the remote channel, not the full session.
+
+    `is_connected` means "remote AND art channels alive"; the KEY_POWER /
+    KEY_MUTE fallbacks only need the remote channel. Gating them on the full
+    session made them unreachable whenever the art channel was down.
+    """
+
+    @pytest.mark.asyncio
+    async def test_power_off_key_power_fallback_uses_remote_channel(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import TVPowerState
+
+        coordinator = SamsungFrameCoordinator(
+            _build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1"
+        )
+        coordinator._st_client = None
+        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
+
+        ws = MagicMock()
+        ws.is_connected = False  # art session down...
+        ws.remote_connected = True  # ...but the remote channel is alive
+        ws.connect_in_progress = False
+        ws.send_key = AsyncMock(return_value=True)
+        ws.disconnect = AsyncMock()
+        coordinator._ws_manager = ws
+
+        await coordinator.async_power_off()
+
+        ws.send_key.assert_awaited_once_with("KEY_POWER")

@@ -117,12 +117,20 @@ class TestConnectEstablishment:
 
     @pytest.mark.asyncio
     async def test_art_handshake_failure_also_fails_connect(self) -> None:
-        """The second (art) connection failing must fail the whole connect."""
+        """The second (art) connection failing must fail the whole connect.
+
+        `connect()` reports full-session truth: with the art channel down
+        there is no art data, so the session is not "connected" — even
+        though the remote channel survives in degraded mode (C18, see
+        TestC18RemoteChannelSurvivesArtFailure).
+        """
         manager = _make_manager([FakeClient(), FakeClient(fail_connect=True)])
 
         assert await manager.connect() is False
         assert manager.is_connected is False
         assert manager._backoff.failure_count == 1
+
+        await manager.disconnect()
 
     @pytest.mark.asyncio
     async def test_concurrent_connects_create_one_client_pair(self) -> None:
@@ -595,3 +603,139 @@ class TestArtModeDataProvenance:
         api._backoff.record_failure()
         cached = await api.fetch_all()
         assert cached.from_cache is True
+
+
+class TestC18RemoteChannelSurvivesArtFailure:
+    """C18: a dead art channel must not disable the remote channel.
+
+    On a 2025 Frame Pro the `com.samsung.art-app` channel can be
+    unconnectable while the TV sits on a normal input, yet KEY_POWER — the
+    key that *enters* art mode — only needs `samsung.remote.control`. The
+    v3.3 both-channel gate threw away a perfectly working remote transport
+    and made art mode unreachable (observed live 2026-08-23).
+
+    The contract under test: an art-channel connect failure degrades to
+    "remote usable, session not connected" instead of full teardown.
+    `is_connected` (which gates art-data freshness and art-entity
+    availability) must stay False.
+    """
+
+    @pytest.mark.asyncio
+    async def test_send_key_works_when_art_channel_fails(self) -> None:
+        remote, art = FakeClient(), FakeClient(fail_connect=True)
+        manager = _make_manager([remote, art])
+
+        assert await manager.connect() is False  # not a full session
+        assert manager.is_connected is False  # art gating intact
+        assert manager.remote_connected is True  # the new signal
+
+        assert await manager.send_key("KEY_POWER") is True
+        payload = json.loads(remote.sent[0].get_payload())
+        assert payload["method"] == "ms.remote.control"
+        assert payload["params"]["DataOfCmd"] == "KEY_POWER"
+
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_art_failure_closes_art_client_but_keeps_remote(self) -> None:
+        remote, art = FakeClient(), FakeClient(fail_connect=True)
+        manager = _make_manager([remote, art])
+
+        await manager.connect()
+
+        assert remote.closed is False
+        assert art.closed is True
+        assert manager.remote is remote
+        assert manager.art is None
+
+        await manager.disconnect()
+        assert remote.closed is True
+        assert manager.remote_connected is False
+
+    @pytest.mark.asyncio
+    async def test_art_failure_still_records_backoff(self) -> None:
+        """Art retries must stay paced, and a backoff-blocked retry must
+        not tear down the working remote channel."""
+        remote, art = FakeClient(), FakeClient(fail_connect=True)
+        manager = _make_manager([remote, art])
+
+        await manager.connect()
+        assert manager._backoff.failure_count == 1
+
+        # Immediately retried connect is blocked by backoff...
+        assert await manager.connect() is False
+        # ...and the degraded remote channel survives it.
+        assert manager.remote_connected is True
+        assert remote.closed is False
+
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_remote_failure_is_still_a_full_failure(self) -> None:
+        remote, art = FakeClient(fail_connect=True), FakeClient()
+        manager = _make_manager([remote, art])
+
+        assert await manager.connect() is False
+        assert manager.remote_connected is False
+        assert manager.remote is None
+        assert await manager.send_key("KEY_POWER") is False
+
+    @pytest.mark.asyncio
+    async def test_degraded_remote_death_gates_send_key(self) -> None:
+        """The live-transport check still applies in degraded mode."""
+        remote, art = FakeClient(), FakeClient(fail_connect=True)
+        manager = _make_manager([remote, art])
+        await manager.connect()
+
+        remote.alive = False
+        assert await manager.send_key("KEY_POWER") is False
+        assert remote.sent == []
+        assert manager.remote_connected is False
+
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_full_connect_publishes_remote_connected_and_mark_dead_clears_it(
+        self,
+    ) -> None:
+        manager = _make_manager([FakeClient(), FakeClient()])
+        assert await manager.connect() is True
+        assert manager.remote_connected is True
+
+        manager._mark_dead("test")
+        assert manager.remote_connected is False
+        assert manager.is_connected is False
+
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_degraded_then_recovery_reconnects_fully(self) -> None:
+        first_remote = FakeClient()
+        manager = _make_manager(
+            [first_remote, FakeClient(fail_connect=True), FakeClient(), FakeClient()]
+        )
+
+        await manager.connect()
+        assert manager.remote_connected is True
+
+        # Art channel comes back (e.g. the TV entered art mode): the next
+        # allowed connect replaces the degraded session with a full one.
+        manager._backoff.record_success()
+        assert await manager.connect() is True
+        assert first_remote.closed is True
+        assert manager.is_connected is True
+        assert manager.remote_connected is True
+
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_get_stats_reports_remote_channel(self) -> None:
+        remote, art = FakeClient(), FakeClient(fail_connect=True)
+        manager = _make_manager([remote, art])
+        await manager.connect()
+
+        stats = manager.get_stats()
+        assert stats["is_connected"] is False
+        assert stats["remote_connected"] is True
+
+        await manager.disconnect()
