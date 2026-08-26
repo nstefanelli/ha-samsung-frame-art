@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.4.3] - 2026-08-26
+
+### Fixed — a standby REST read no longer cancels an in-flight power-on
+
+`_async_confirm_powering_on()` fired `CONFIRMED_OFF` whenever the TV's REST
+PowerState read "off"/"standby" — including on the refresh that runs
+immediately after a power-on command. A SmartThings cloud power-on takes
+~25-60 s to land, so the panel is *expected* to read dark for most of that
+window; the premature `CONFIRMED_OFF` cancelled the `POWERING_ON` intent
+within 150 ms (observed live 2026-08-26, twice) and made Home Assistant
+report the TV `off` through the whole in-flight wake. Downstream automation
+layers reacting to that wrong truth force-reverted the user's source
+selection and, in one reproduced case, powered off the TV mid-wake (the
+power-off was dispatched 163 ms *before* the original power-on finally
+landed).
+
+The probe now only resolves the transition in one direction: a PowerState of
+`on` still confirms early via `CONFIRMED_ON` (its C#8 purpose — a TV that
+refuses inbound TCP in art mode can still confirm this way). A dark reading
+during a pending power-on resolves nothing; failure resolution belongs to
+the state machine's 45 s transition timeout, which deliberately lands on
+`UNKNOWN` because a timer is not evidence. Behavior dated to v3.3.0.
+
+`StateEvent.CONFIRMED_OFF` and its transition rows are unchanged (the
+power-off confirm path and the C#14 semantics still stand); this only
+removes the one premature producer.
+
+Regression coverage: `TestPowerOnConfirmDoesNotRefutePendingWake` (3 tests).
+452 tests total.
+
 ## [3.4.2] - 2026-08-24
 
 ### Fixed — a dead art channel no longer disables KEY_POWER (C18)

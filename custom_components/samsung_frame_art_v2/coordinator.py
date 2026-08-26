@@ -1384,16 +1384,19 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         power_state = str(
             (info.get("device") or {}).get("PowerState") or ""
         ).lower()
-        # The TV's own answer is stronger than a poll inference, so it gets
-        # the CONFIRMED_* events (C#14). Anything other than a recognised
-        # value resolves nothing — silence is not evidence of dark.
+        # The TV's own "on" is stronger than a poll inference, so it gets
+        # CONFIRMED_ON (C#14). An "off"/"standby" read, however, resolves
+        # NOTHING here: this probe only runs while a power-on is pending, and
+        # a SmartThings cloud power-on takes ~25-60s to land — the panel is
+        # EXPECTED to read dark for most of that window. Emitting
+        # CONFIRMED_OFF from such a read cancelled the POWERING_ON intent
+        # within 150ms (observed live 2026-08-26) and made HA report "off"
+        # through the whole in-flight wake. Failure resolution belongs to
+        # the state machine's 45s transition timeout.
         if power_state == "on":
             self._power_truth_source = POWER_SOURCE_WEBSOCKET
             self._state_machine.process_event(StateEvent.CONFIRMED_ON)
             return True
-        if power_state in ("off", "standby"):
-            self._power_truth_source = POWER_SOURCE_WEBSOCKET
-            self._state_machine.process_event(StateEvent.CONFIRMED_OFF)
         return False
 
     async def _async_discover_mac(self) -> None:

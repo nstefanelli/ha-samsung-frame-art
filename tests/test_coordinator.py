@@ -175,3 +175,73 @@ class TestC18RemoteChannelFallbacks:
         await coordinator.async_power_off()
 
         ws.send_key.assert_awaited_once_with("KEY_POWER")
+
+
+class TestPowerOnConfirmDoesNotRefutePendingWake:
+    """A standby REST read must not cancel an in-flight power-on.
+
+    SmartThings cloud power-ons take ~25-60s to land; the REST PowerState
+    probe answers "standby" the whole time. Emitting CONFIRMED_OFF from that
+    read dropped the POWERING_ON intent within 150ms (observed live
+    2026-08-26), so HA reported the TV "off" during the entire wake and the
+    AV layer reacted to the wrong truth — up to and including powering off
+    the waking TV. Failure resolution belongs to the state machine's 45s
+    transition timeout, not to a dark-panel reading taken mid-wake. The
+    probe's job (C#8) is to confirm ON early; only that half survives.
+    """
+
+    def _powering_on_coordinator(self):
+        from samsung_frame_art_v2.core.state_machine import TVPowerState
+
+        coordinator = SamsungFrameCoordinator(
+            _build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1"
+        )
+        coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
+        coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        assert coordinator._state_machine.state is TVPowerState.POWERING_ON
+        return coordinator
+
+    def _patched_rest(self, power_state):
+        from unittest.mock import patch
+
+        rest = MagicMock()
+        rest.rest_device_info = AsyncMock(
+            return_value={"device": {"PowerState": power_state}}
+        )
+        return patch(
+            "samsung_frame_art_v2.coordinator.SamsungTVAsyncRest",
+            MagicMock(return_value=rest),
+        )
+
+    @pytest.mark.asyncio
+    async def test_standby_read_does_not_cancel_pending_power_on(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import TVPowerState
+
+        coordinator = self._powering_on_coordinator()
+        with self._patched_rest("standby"):
+            result = await coordinator._async_confirm_powering_on()
+
+        assert result is False
+        assert coordinator._state_machine.state is TVPowerState.POWERING_ON
+
+    @pytest.mark.asyncio
+    async def test_off_read_does_not_cancel_pending_power_on(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import TVPowerState
+
+        coordinator = self._powering_on_coordinator()
+        with self._patched_rest("off"):
+            result = await coordinator._async_confirm_powering_on()
+
+        assert result is False
+        assert coordinator._state_machine.state is TVPowerState.POWERING_ON
+
+    @pytest.mark.asyncio
+    async def test_on_read_still_confirms_power_on(self) -> None:
+        from samsung_frame_art_v2.core.state_machine import TVPowerState
+
+        coordinator = self._powering_on_coordinator()
+        with self._patched_rest("on"):
+            result = await coordinator._async_confirm_powering_on()
+
+        assert result is True
+        assert coordinator._state_machine.state is TVPowerState.ON
