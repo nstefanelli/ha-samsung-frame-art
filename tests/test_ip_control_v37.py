@@ -458,12 +458,17 @@ class TestPowerOn:
         assert coordinator._state_machine.state == TVPowerState.POWERING_ON
 
     @pytest.mark.asyncio
-    async def test_deep_sleep_skips_ip_control_and_wakes_with_wol(self) -> None:
-        """REST silent: port 1516 is not up either; only WoL reaches it."""
+    async def test_silent_rest_still_tries_ip_control_then_wol(self) -> None:
+        """v3.7.4: REST silent does not mean 1516 is down (2025 Frame goes
+        REST-quiet for seconds after power-off with its network up). IP
+        Control is tried, bounded, and WoL is still sent."""
+        from samsung_frame_art_v2.api.ip_control import IPControlUnreachable
+
         coordinator, client, _ws = _paired(TVPowerState.OFF)
         coordinator._last_local_power_state = None
+        client.set_power = AsyncMock(side_effect=IPControlUnreachable("asleep"))
         await coordinator.async_power_on()
-        client.set_power.assert_not_awaited()
+        client.set_power.assert_awaited_once_with(True)
         coordinator.hass.async_add_executor_job.assert_awaited_once()
 
     @pytest.mark.asyncio

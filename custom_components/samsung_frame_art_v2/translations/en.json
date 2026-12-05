@@ -72,7 +72,7 @@
         },
         "data_description": {
           "local_power_polling": "Reads the TV's REST API once per update to tell on from off (and, with IP Control paired, the current input and volume while it is on). Turn this off if a TV wakes up by itself; the state then only updates when you send a command.",
-          "source_list_text": "One source per line as Name=VALUE. VALUE is an IP Control input (HDMI1-HDMI4 or TV; needs IP Control pairing), a key (KEY_SOURCE), a key sequence joined with + where KEY_X*N repeats a key and a bare number pauses that many ms (KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER), or NOOP to accept the source without sending anything."
+          "source_list_text": "One source per line as Name=VALUE. VALUE is an IP Control input (HDMI1-HDMI9 or TV; needs IP Control pairing), a key (KEY_SOURCE), a key sequence joined with + where KEY_X*N repeats a key and a bare number pauses that many ms (KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER), or NOOP to accept the source without sending anything."
         }
       },
       "pair_ip_control": {

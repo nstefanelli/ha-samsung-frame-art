@@ -1498,11 +1498,12 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Normal power on
         ip_sent = False
-        if (
-            self.ip_control_ready
-            and self._ip_control is not None
-            and self._last_local_power_state is not None
-        ):
+        # Always tried (bounded by IP_CONTROL_POWER_ON_TIMEOUT), even when the
+        # last REST read was silent (v3.7.4): the 2025 Frame's REST goes quiet
+        # for a few seconds after power-off while its network stays up, and a
+        # turn-on in that window skipped IP Control and relied on WoL, which
+        # that model ignores. A truly asleep TV just costs the timeout.
+        if self.ip_control_ready and self._ip_control is not None:
             try:
                 await asyncio.wait_for(
                     self._ip_control.set_power(True),

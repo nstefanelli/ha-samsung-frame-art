@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.4] - 2026-12-05
+
+### Fixed
+
+- **Turn-on right after turn-off failed on the 2025 Frame.** Its REST API
+  goes silent for a few seconds after power-off while the network (and IP
+  Control) stays up; a turn-on in that window skipped IP Control `powerOn`
+  ("network asleep") and relied on Wake-on-LAN, which that model ignores.
+  IP Control `powerOn` is now always tried first (capped at 2 s), then WoL.
+- Options help text listed IP Control inputs as HDMI1-HDMI4 (now HDMI1-HDMI9).
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
