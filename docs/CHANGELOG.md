@@ -6,6 +6,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-05
+
+Fixes from a four-reviewer code review of v3.7.0 (power/state logic, silent
+failures, HA practices, test coverage). Every fix has a regression test that
+fails on v3.7.0 (`tests/test_review_fixes_v371.py`, 14 tests).
+
+### Fixed
+
+- **A command issued during a REST read could be undone by it.** The poll
+  captured the state before awaiting the read (up to ~3 s against a silent
+  TV) and judged the result against that stale snapshot: a dark read
+  cancelled a fresh power-on, an `on` read cancelled a fresh power-off. The
+  REST and IP Control polls now read the state after the await. (Bug since
+  v3.5.0.)
+- **Entities went unavailable during every Wake-on-LAN wake.** With REST
+  power evidence available, a pending power-on no longer authorizes a
+  WebSocket handshake against a still-dark TV (it blocked the poll and then
+  raised `UpdateFailed`); a failed handshake during any pending command is a
+  describable state. Home Assistant drops service calls to unavailable
+  entities, so a second turn-on or a cancel was lost.
+- **Turn-on from a remembered (unconfirmed) art state** became an art-mode
+  exit (short timeout, no WoL resends); it is now a real power-on.
+- **The WebSocket pairing token was logged** by the vendored samsungtvws
+  (INFO "New token …", the `token=` WS URL, `ms.channel.connect` payloads).
+  All such log lines now go through `helper.redact_tokens()`.
+- **Refused art-mode changes reported success:** selecting "Art Mode", and
+  leaving art mode before a key sequence or an app launch, now fail the
+  service call when the toggle is refused.
+- **Wake-on-LAN:** every send is guarded (one unroutable target or a
+  malformed MAC no longer aborts the rest, fails a poll, or fails a power-on
+  IP Control already performed); sends are counted.
+- **Held KEY_POWER** fallback ended on a single slow REST read; it now needs
+  a real `standby` or two silent reads.
+- **select_source** stops retrying the input when a power-off starts, and
+  the IP Control state read is skipped mid power-off.
+- **IP Control pairing is a progress step** instead of a form POST held open
+  for up to 75 s (a proxy or browser could drop it after the TV had already
+  issued — and revoked the previous — token). Re-pairing from options stores
+  the new token the moment it arrives.
+- Power on/off failures now say why (not paired, token rejected, no MAC,
+  remote channel down, …).
+- Deprecated HA APIs: `device_registry.async_get_device(identifiers=)`
+  (removal 2027.8) → `async_get_device_by_identifier` with a fallback for
+  older HA; `DeviceInfo` item assignment (removal 2027.12) → constructor.
+
 ## [3.7.0] - 2026-12-05
 
 ### Breaking

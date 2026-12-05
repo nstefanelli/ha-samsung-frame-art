@@ -48,6 +48,9 @@
     "abort": {
       "already_configured": "This TV is already configured.",
       "reconfigure_successful": "The TV was reconfigured."
+    },
+    "progress": {
+      "ip_control_pair": "Waiting for you to select Allow on the TV (up to about a minute). The TV must be on and out of art mode for the prompt to appear."
     }
   },
   "options": {
@@ -86,6 +89,9 @@
     },
     "abort": {
       "ip_control_paired": "IP Control is paired. The integration is reloading."
+    },
+    "progress": {
+      "ip_control_pair": "Waiting for you to select Allow on the TV (up to about a minute). The TV must be on and out of art mode for the prompt to appear."
     }
   },
   "issues": {

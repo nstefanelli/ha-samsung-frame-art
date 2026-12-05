@@ -203,6 +203,9 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         """Initialize the config flow."""
         self._data: dict[str, Any] = {}
+        self._pair_task: asyncio.Task | None = None
+        self._pair_error: str | None = None
+        self._token: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -269,20 +272,15 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Pair Samsung IP Control (port 1516), or skip it."""
         errors: dict[str, str] = {}
+        if self._pair_error:
+            errors["base"] = self._pair_error
+            self._pair_error = None
         if user_input is not None:
             if user_input.get(CONF_SKIP_IP_CONTROL):
                 return self.async_create_entry(
                     title=self._data[CONF_NAME], data=self._data
                 )
-            token, error = await _async_pair_ip_control(
-                self.hass, self._data[CONF_HOST]
-            )
-            if token:
-                return self.async_create_entry(
-                    title=self._data[CONF_NAME],
-                    data={**self._data, CONF_IP_CONTROL_TOKEN: token},
-                )
-            errors["base"] = error or "ip_control_failed"
+            return await self.async_step_ip_control_pair()
 
         return self.async_show_form(
             step_id="ip_control",
@@ -291,6 +289,42 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
             description_placeholders={"name": self._data.get(CONF_NAME, "")},
+        )
+
+    async def async_step_ip_control_pair(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Wait for Allow on the TV as a progress step (v3.7.1).
+
+        A form POST held open for up to ~75 s can be dropped by the browser
+        or a proxy; the TV would then have issued a token nobody received.
+        """
+        if self._pair_task is None:
+            self._pair_task = self.hass.async_create_task(
+                _async_pair_ip_control(self.hass, self._data[CONF_HOST])
+            )
+        if not self._pair_task.done():
+            return self.async_show_progress(
+                step_id="ip_control_pair",
+                progress_action="ip_control_pair",
+                progress_task=self._pair_task,
+                description_placeholders={"name": self._data.get(CONF_NAME, "")},
+            )
+        token, error = self._pair_task.result()
+        self._pair_task = None
+        if token:
+            self._token = token
+            return self.async_show_progress_done(next_step_id="ip_control_done")
+        self._pair_error = error or "ip_control_failed"
+        return self.async_show_progress_done(next_step_id="ip_control")
+
+    async def async_step_ip_control_done(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Create the entry with the token the TV handed out."""
+        return self.async_create_entry(
+            title=self._data[CONF_NAME],
+            data={**self._data, CONF_IP_CONTROL_TOKEN: self._token},
         )
 
     async def async_step_reconfigure(
@@ -441,25 +475,61 @@ class SamsungFrameArtOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """(Re)pair IP Control. Replaces any token the TV handed out before."""
         errors: dict[str, str] = {}
-        entry = self.config_entry
+        if getattr(self, "_pair_error", None):
+            errors["base"] = self._pair_error
+            self._pair_error = None
         if user_input is not None:
-            token, error = await _async_pair_ip_control(
-                self.hass, entry.data[CONF_HOST]
-            )
-            if token:
-                # Updating the entry data reloads it (update listener), which
-                # also drops the "re-pair IP Control" Repairs issue.
-                self.hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, CONF_IP_CONTROL_TOKEN: token}
-                )
-                return self.async_abort(reason="ip_control_paired")
-            errors["base"] = error or "ip_control_failed"
+            return await self.async_step_pair_ip_control_run()
 
         return self.async_show_form(
             step_id="pair_ip_control",
             data_schema=vol.Schema({}),
             errors=errors,
         )
+
+    async def _async_pair_and_store(self) -> tuple[str | None, str | None]:
+        """Pair and write the token into the entry AS SOON AS it arrives.
+
+        The TV keeps one token: re-pairing revokes the working one, so the
+        new token must survive even if this flow is abandoned (v3.7.1).
+        Updating the entry data reloads it (update listener), which also
+        drops the "re-pair IP Control" Repairs issue.
+        """
+        entry = self.config_entry
+        token, error = await _async_pair_ip_control(self.hass, entry.data[CONF_HOST])
+        if token:
+            self.hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_IP_CONTROL_TOKEN: token}
+            )
+        return token, error
+
+    async def async_step_pair_ip_control_run(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Wait for Allow on the TV as a progress step (v3.7.1)."""
+        task = getattr(self, "_pair_task", None)
+        if task is None:
+            task = self._pair_task = self.hass.async_create_task(
+                self._async_pair_and_store()
+            )
+        if not task.done():
+            return self.async_show_progress(
+                step_id="pair_ip_control_run",
+                progress_action="ip_control_pair",
+                progress_task=task,
+            )
+        token, error = task.result()
+        self._pair_task = None
+        if token:
+            return self.async_show_progress_done(next_step_id="pair_ip_control_done")
+        self._pair_error = error or "ip_control_failed"
+        return self.async_show_progress_done(next_step_id="pair_ip_control")
+
+    async def async_step_pair_ip_control_done(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The token is already stored (see `_async_pair_and_store`)."""
+        return self.async_abort(reason="ip_control_paired")
 
     def _parse_source_list(self, text: str) -> dict[str, str]:
         """Parse source text to dict."""

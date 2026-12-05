@@ -288,11 +288,24 @@ class TestLocalPowerOff:
         assert coordinator.tv_state == TVState.OFF
 
     @pytest.mark.asyncio
-    async def test_silence_also_ends_the_hold(self) -> None:
-        coordinator, ws = self._armed(TVPowerState.ART_MODE, None)
+    async def test_two_silent_reads_end_the_hold(self) -> None:
+        coordinator, ws = self._armed(TVPowerState.ART_MODE, None, None, None, None)
         with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()):
             await coordinator.async_power_off()
         ws.release_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_one_slow_read_does_not_end_the_hold(self) -> None:
+        """v3.7.1: a single missed REST answer is not standby."""
+        coordinator, ws = self._armed(
+            TVPowerState.ON, None, "on", "on", "standby", "standby"
+        )
+        reader = coordinator._async_read_local_power_state
+        with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()):
+            await coordinator.async_power_off()
+        ws.release_key.assert_not_awaited()
+        # The hold kept going past the silent read and ended on "standby".
+        assert reader.await_count >= 4
 
     @pytest.mark.asyncio
     async def test_a_hold_that_never_lands_is_released_and_fails(self) -> None:

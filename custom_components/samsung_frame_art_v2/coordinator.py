@@ -35,6 +35,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .core.compat import device_for_entry
 from .core.state_machine import TVStateMachine, TVPowerState, StateEvent
 from .samsungtvws.async_rest import SamsungTVAsyncRest
 from .core.retry import BackoffConfig
@@ -670,8 +671,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if self._device_id is not None:
             return self._device_id
         device_registry = dr.async_get(self.hass)
-        device = device_registry.async_get_device(
-            identifiers={(DOMAIN, self._identity_root)}
+        device = device_for_entry(
+            device_registry, (DOMAIN, self._identity_root), self.entry.entry_id
         )
         if device:
             self._device_id = device.id
@@ -849,7 +850,15 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 # The TV answering "PowerState: on" over its own REST API is
                 # the strongest evidence there is that it is awake.
                 or locally_confirmed_on
-                or raw_state == TVPowerState.POWERING_ON
+                # With REST power evidence a wake is confirmed by REST; a
+                # WebSocket handshake against a still-dark TV only blocks
+                # the poll (up to connect_timeout) and then failed it
+                # (v3.7.1). Without it, the pending power-on still
+                # authorizes the connect.
+                or (
+                    raw_state == TVPowerState.POWERING_ON
+                    and not self.local_power_polling
+                )
             )
             if not connection_authorized:
                 return await self._async_publish_without_local_io(poll)
@@ -857,7 +866,14 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             if not connected:
                 # The REST PowerState read is an evidence source in its own
                 # right: if it just answered, the entity is not blind (D3).
-                if poll.state is not None or locally_confirmed_on:
+                if (
+                    poll.state is not None
+                    or locally_confirmed_on
+                    or raw_state.is_transitional
+                ):
+                    # A pending command is a describable state, never an
+                    # unavailable entity: HA drops service calls (a second
+                    # turn_on, a cancel) to unavailable entities (v3.7.1).
                     _LOGGER.debug(
                         "WebSocket to %s failed; publishing REST power truth",
                         self._host,
@@ -1040,9 +1056,13 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         POWERING_OFF an `on` read is the panel still going down.
         """
         poll = _PollEvidence()
-        raw_state = self._state_machine.state
         power_state = await self._async_read_local_power_state()
         self._last_local_power_state = power_state
+        # Read AFTER the await (v3.7.1): the read can take seconds against a
+        # silent TV, and a command issued meanwhile must be judged by the
+        # guards below — a stale snapshot let a dark read cancel a fresh
+        # power-on and an `on` read cancel a fresh power-off.
+        raw_state = self._state_machine.state
 
         if power_state is None:
             if self._ws_manager.is_connected:
@@ -1085,7 +1105,12 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             # state machine's timeout still bounds the whole attempt.
             if self._mac:
                 broadcasts = await self._async_wol_broadcasts()
-                await self.hass.async_add_executor_job(self._send_wol, broadcasts)
+                try:
+                    await self.hass.async_add_executor_job(
+                        self._send_wol, broadcasts
+                    )
+                except Exception as err:  # noqa: BLE001 - never fail a poll
+                    _LOGGER.debug("WoL resend for %s failed: %s", self._host, err)
             return poll
         poll.state = TVState.OFF
         self._state_machine.process_event(StateEvent.CONFIRMED_OFF)
@@ -1181,7 +1206,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         client = self._ip_control
         if client is None:
             return
-        raw_state = self._state_machine.state
         try:
             art_on = await client.get_art_mode()
         except IPControlUnauthorized:
@@ -1191,6 +1215,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("IP Control art read on %s failed: %s", self._host, err)
             art_on = None
 
+        raw_state = self._state_machine.state  # after the await (v3.7.1)
         if art_on is not None and raw_state not in (
             TVPowerState.POWERING_OFF,
             TVPowerState.POWERING_ON,
@@ -1206,6 +1231,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 if self._state_machine.process_event(StateEvent.POLL_ON):
                     self._power_truth_source = POWER_SOURCE_IP_CONTROL
 
+        if self._state_machine.state == TVPowerState.POWERING_OFF:
+            # Never talk to a TV that is going down (v3.7.1).
+            return
         try:
             states = await client.get_tv_states()
         except IPControlUnauthorized:
@@ -1262,6 +1290,16 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                         await client.set_input(target)
                         break
                     except IPControlMethodUnavailable:
+                        if self._state_machine.state in (
+                            TVPowerState.POWERING_OFF,
+                            TVPowerState.OFF,
+                        ):
+                            # A power-off started meanwhile: never keep
+                            # talking to a TV that is going down (v3.7.1).
+                            raise CommandError(
+                                f"TV is powering off; not selecting {target}",
+                                command="select_source",
+                            ) from None
                         if not left_art:
                             # Art mode we did not know about.
                             await _leave_art()
@@ -1381,7 +1419,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     broadcasts.add(str(network.broadcast_address))
         return sorted(broadcasts)
 
-    def _send_wol(self, broadcasts: list[str] | None = None) -> None:
+    def _send_wol(self, broadcasts: list[str] | None = None) -> int:
         """Send WoL magic packets (runs in executor).
 
         Sends the default broadcast, the broadcast of every HA subnet that
@@ -1390,19 +1428,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         the host), and a packet directed at the TV's IP for a TV routed from
         another VLAN whose NIC is still up.
         """
+        sent = 0
+        targets: list[str | None] = [None, *(broadcasts or ()), self._host]
         for attempt in range(WOL_PACKET_REPEATS):
             if attempt:
                 time.sleep(0.2)
-            wakeonlan.send_magic_packet(self._mac)
-            for broadcast in broadcasts or ():
+            for target in targets:
                 try:
-                    wakeonlan.send_magic_packet(self._mac, ip_address=broadcast)
-                except OSError as err:
-                    _LOGGER.debug("WoL broadcast to %s failed: %s", broadcast, err)
-            try:
-                wakeonlan.send_magic_packet(self._mac, ip_address=self._host)
-            except OSError as err:
-                _LOGGER.debug("Directed WoL to %s failed: %s", self._host, err)
+                    if target is None:
+                        wakeonlan.send_magic_packet(self._mac)
+                    else:
+                        wakeonlan.send_magic_packet(self._mac, ip_address=target)
+                    sent += 1
+                except (OSError, ValueError) as err:
+                    # Every send is guarded (v3.7.1): one unroutable target
+                    # (or a malformed stored MAC) must not abort the others,
+                    # crash a poll, or fail a power-on that IP Control did.
+                    _LOGGER.debug(
+                        "WoL to %s failed: %s", target or "255.255.255.255", err
+                    )
+        return sent
 
     async def async_power_on(self) -> None:
         """Turn on the TV.
@@ -1471,14 +1516,45 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     "IP Control powerOn on %s failed: %s", self._host, err
                 )
 
+        wol_sent = 0
         if self._mac:
             broadcasts = await self._async_wol_broadcasts()
-            await self.hass.async_add_executor_job(self._send_wol, broadcasts)
-            _LOGGER.info("Sent WoL packets to %s (%s)", self._mac, self._host)
-        elif not ip_sent:
-            raise CommandError("Failed to power on TV", command="power_on")
+            wol_sent = await self.hass.async_add_executor_job(
+                self._send_wol, broadcasts
+            )
+            if wol_sent:
+                _LOGGER.info(
+                    "Sent %d WoL packets to %s (%s)", wol_sent, self._mac, self._host
+                )
+        if not wol_sent and not ip_sent:
+            reasons = []
+            if not self._mac:
+                reasons.append("no MAC address known for Wake-on-LAN")
+            elif not wol_sent:
+                reasons.append("every Wake-on-LAN send failed")
+            if not self.ip_control_ready:
+                reasons.append("IP Control not paired")
+            elif self._last_local_power_state is None:
+                reasons.append("TV network asleep, IP Control powerOn not possible")
+            else:
+                reasons.append("IP Control powerOn failed")
+            raise CommandError(
+                "Failed to power on TV: " + "; ".join(reasons), command="power_on"
+            )
 
-        self._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        # A remembered (unconfirmed) art state must not turn this wake into
+        # an art-mode exit: (ART_MODE, CMD_POWER_ON) is EXITING_ART_MODE, whose
+        # timeout is short and whose dark reads never resend WoL (v3.7.1).
+        if self._state_machine.state in (
+            TVPowerState.ART_MODE,
+            TVPowerState.ENTERING_ART_MODE,
+            TVPowerState.EXITING_ART_MODE,
+        ):
+            self._state_machine.force_state(
+                TVPowerState.POWERING_ON, source="power_on_unconfirmed_art"
+            )
+        else:
+            self._state_machine.process_event(StateEvent.CMD_POWER_ON)
         # Without this the next poll is up to OFF_UPDATE_INTERVAL (60s)
         # away, and the transition times out at 45s before anything ever
         # tries to confirm it (C#3).
@@ -1497,9 +1573,19 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if not await self._ws_manager.press_key("KEY_POWER"):
             return False
         deadline = time.monotonic() + LOCAL_POWER_OFF_MAX_HOLD
+        silent = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(LOCAL_POWER_OFF_POLL_INTERVAL)
-            if await self._async_read_local_power_state() != "on":
+            state = await self._async_read_local_power_state()
+            if state is None:
+                # One slow answer is not standby (v3.7.1); the poll uses the
+                # same rule (LOCAL_UNREACHABLE_OFF_POLLS).
+                silent += 1
+                if silent >= LOCAL_UNREACHABLE_OFF_POLLS:
+                    return True
+                continue
+            silent = 0
+            if state != "on":
                 return True
         await self._ws_manager.release_key("KEY_POWER")
         return False
@@ -1542,12 +1628,17 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # Signal power-off to state machine FIRST (prevents WebSocket event confusion)
         self._state_machine.process_event(StateEvent.CMD_POWER_OFF)
 
+        reasons: list[str] = []
+        if not self.ip_control_ready:
+            reasons.append("IP Control not paired")
         if self.ip_control_ready and self._ip_control is not None:
             try:
                 await self._ip_control.set_power(False)
             except IPControlUnauthorized:
                 self._note_ip_control_unauthorized()
+                reasons.append("IP Control token rejected (re-pair)")
             except IPControlError as err:
+                reasons.append(f"IP Control powerOff failed ({err})")
                 _LOGGER.warning(
                     "IP Control powerOff failed on %s; trying held KEY_POWER: %s",
                     self._host,
@@ -1571,7 +1662,13 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 await self.async_request_refresh()
                 return
             _LOGGER.warning("Held KEY_POWER did not power off %s", self._host)
+            reasons.append("held KEY_POWER did not reach standby")
         else:
+            reasons.append(
+                "remote channel down"
+                if not self._ws_manager.remote_connected
+                else f"panel not confirmed lit ({self.tv_state.value})"
+            )
             _LOGGER.debug(
                 "Skipping held KEY_POWER for %s: remote channel %s, state %s",
                 self._host,
@@ -1591,7 +1688,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             # last_update_success to True outside a poll (C#9).
             self.async_update_listeners()
 
-        raise CommandError("All power-off methods failed", command="power_off")
+        raise CommandError(
+            "All power-off methods failed: " + "; ".join(reasons), command="power_off"
+        )
 
     async def async_send_key(self, key: str) -> None:
         """Send a remote key."""
@@ -1768,6 +1867,21 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         await asyncio.sleep(0.5)
         return True
 
+    async def _async_require_art_mode(self, enabled: bool, command: str) -> None:
+        """`async_set_art_mode` for callers that must not continue on a refusal.
+
+        A refused toggle (panel not confirmed lit, no IP Control) used to be
+        ignored: "Art Mode" was reported as selected, and keys / app
+        launches were sent into art mode (v3.7.1).
+        """
+        if not await self.async_set_art_mode(enabled):
+            raise CommandError(
+                f"Art mode {'on' if enabled else 'off'} was refused: the "
+                "panel state is not confirmed (pair IP Control for absolute "
+                "art mode control)",
+                command=command,
+            )
+
     async def async_select_source(self, source: str) -> None:
         """Select an input source from the options source list.
 
@@ -1781,7 +1895,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         too (`select_source: HDMI2`).
         """
         if source == ART_MODE_SOURCE:
-            await self.async_set_art_mode(True)
+            await self._async_require_art_mode(True, "select_source")
             self._current_source = ART_MODE_SOURCE
             return
 
@@ -1802,7 +1916,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         if value.upper().startswith("KEY_"):
             if self.art_mode_status == ArtModeStatus.ON:
-                await self.async_set_art_mode(False)
+                await self._async_require_art_mode(False, "select_source")
                 await asyncio.sleep(1)
             await self._async_send_key_sequence(value)
             self._current_source = source
@@ -1814,7 +1928,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     async def async_launch_app(self, app_id: str) -> None:
         """Launch an application."""
         if self.art_mode_status == ArtModeStatus.ON:
-            await self.async_set_art_mode(False)
+            await self._async_require_art_mode(False, "launch_app")
             await asyncio.sleep(1)
         if not await self._ws_manager.run_app(app_id):
             raise CommandError(f"Failed to launch app {app_id}", command="launch_app")

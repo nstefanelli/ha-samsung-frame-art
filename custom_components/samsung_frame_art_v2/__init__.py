@@ -6,6 +6,8 @@ remote keys, Wake-on-LAN for power-on. SmartThings support was removed.
 """
 from __future__ import annotations
 
+from typing import Any
+
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -16,6 +18,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.exceptions import HomeAssistantError
 
+from .core.compat import device_for_entry
 from .const import (
     DOMAIN, CONF_HOST, CONF_NAME, CONF_MAC, CONF_MODEL, CONF_SW_VERSION,
     PLATFORMS,
@@ -125,7 +128,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         migrated += 1
 
     device_registry = dr.async_get(hass)
-    device = device_registry.async_get_device(identifiers={(DOMAIN, old_host)})
+    device = device_for_entry(device_registry, (DOMAIN, old_host), entry.entry_id)
     if device is not None:
         updates: dict = {"new_identifiers": {(DOMAIN, st_device_id)}}
         if mac := entry.data.get(CONF_MAC):
@@ -239,15 +242,18 @@ def get_device_info(coordinator: SamsungFrameCoordinator, entry: ConfigEntry) ->
     wrote, or setup after a migration registers a SECOND device for the same
     TV and the first one goes stale.
     """
-    info = DeviceInfo(
+    # Built in one call: assigning DeviceInfo keys afterwards is deprecated
+    # now that DeviceInfo is a class (removal in HA 2027.12).
+    extra: dict[str, Any] = {}
+    if sw_version := entry.data.get(CONF_SW_VERSION):
+        extra["sw_version"] = sw_version
+    if mac := (coordinator.mac or entry.data.get(CONF_MAC)):
+        extra["connections"] = {(CONNECTION_NETWORK_MAC, mac)}
+    return DeviceInfo(
         identifiers={(DOMAIN, identity_root(entry.data))},
         name=entry.data.get(CONF_NAME, "Samsung Frame TV"),
         manufacturer="Samsung",
         model=entry.data.get(CONF_MODEL) or "Frame TV",
         configuration_url=f"http://{entry.data[CONF_HOST]}:{REST_API_PORT}/api/v2/",
+        **extra,
     )
-    if sw_version := entry.data.get(CONF_SW_VERSION):
-        info["sw_version"] = sw_version
-    if mac := (coordinator.mac or entry.data.get(CONF_MAC)):
-        info["connections"] = {(CONNECTION_NETWORK_MAC, mac)}
-    return info

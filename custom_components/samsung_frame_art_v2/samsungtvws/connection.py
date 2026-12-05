@@ -16,6 +16,7 @@ its own non-blocking token/URL helpers.
 import logging
 from typing import Any, Dict, Optional
 
+from . import helper
 from .event import MS_ERROR_EVENT
 from .version import __version__
 
@@ -69,11 +70,11 @@ class SamsungTVWSBaseConnection:
     def _websocket_event(self, event: str, response: Dict[str, Any]) -> None:
         """Handle websocket event."""
         if event == MS_ERROR_EVENT:
-            _LOGGING.warning("SamsungTVWS websocket error message: %s", response)
+            _LOGGING.warning("SamsungTVWS websocket error message: %s", helper.redact_tokens(response))
             message = response.get("data", {}).get("message")
             if message == "unrecognized method value : ms.remote.control":
                 _LOGGING.error(
                     "Your TV does not seem to support v2 API, please try v1 API"
                 )
         else:
-            _LOGGING.debug("SamsungTVWS websocket event: %s", response)
+            _LOGGING.debug("SamsungTVWS websocket event: %s", helper.redact_tokens(response))

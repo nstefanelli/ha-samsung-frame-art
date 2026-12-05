@@ -96,9 +96,9 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
 
     async def _set_token_async(self, token: str) -> None:
         """Set token without blocking the event loop."""
-        _LOGGING.info("New token %s", token)
+        _LOGGING.info("New pairing token received")
         if self.token_file is not None:
-            _LOGGING.debug("Save token to file: %s", token)
+            _LOGGING.debug("Saving pairing token to file")
             await asyncio.to_thread(_write_token_file, self.token_file, token)
         else:
             self.token = token
@@ -122,7 +122,7 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
         """Check for token in response without blocking the event loop."""
         token = response.get("data", {}).get("token")
         if token:
-            _LOGGING.debug("Got token %s", token)
+            _LOGGING.debug("Got pairing token")
             await self._set_token_async(token)
 
     async def open(self) -> ClientConnection:
@@ -132,7 +132,7 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
 
         url = await self._format_websocket_url_async(self.endpoint)
 
-        _LOGGING.debug("WS url %s", url)
+        _LOGGING.debug("WS url %s", helper.redact_tokens(url))
         connect_kwargs: Dict[str, Any] = {}
         if self._is_ssl_connection():
             connect_kwargs["ssl"] = get_ssl_context()
@@ -276,7 +276,7 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
             payload = command.get_payload()
         else:
             payload = json.dumps(command)
-        _LOGGING.debug("SamsungTVWS websocket command: %s", payload)
+        _LOGGING.debug("SamsungTVWS websocket command: %s", helper.redact_tokens(payload))
         await connection.send(payload)
 
         await asyncio.sleep(delay)

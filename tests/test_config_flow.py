@@ -15,6 +15,8 @@ Pinned down here:
 """
 from __future__ import annotations
 
+import asyncio
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -74,6 +76,24 @@ def _build_flow(existing: list | None = None) -> SamsungFrameArtConfigFlow:
     flow.hass.config_entries.async_entry_for_domain_unique_id.return_value = None
     flow.hass.config_entries.async_entries.return_value = existing or []
     return flow
+
+
+async def _drive_progress(flow, result):
+    """Run a progress step to completion, as HA's flow manager would.
+
+    v3.7.1: pairing is a progress step. Await the background task, re-enter
+    the progress step, then follow progress_done to its next step.
+    """
+    assert result["type"] is FlowResultType.SHOW_PROGRESS, result
+    step_id = result["step_id"]
+    await flow._pair_task
+    done = await getattr(flow, f"async_step_{step_id}")()
+    assert done["type"] is FlowResultType.SHOW_PROGRESS_DONE, done
+    return await getattr(flow, f"async_step_{done['step_id']}")()
+
+
+def _real_tasks(flow) -> None:
+    flow.hass.async_create_task = lambda coro, *a, **k: asyncio.ensure_future(coro)
 
 
 def _patch_pairing(result):
@@ -236,7 +256,8 @@ class TestIpControlStep:
             "samsung_frame_art_v2.config_flow.async_get_clientsession",
             MagicMock(),
         ):
-            result = await flow.async_step_ip_control({})
+            _real_tasks(flow)
+            result = await _drive_progress(flow, await flow.async_step_ip_control({}))
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert result["version"] == 2
         assert result["data"][CONF_IP_CONTROL_TOKEN] == FAKE_TOKEN
@@ -268,7 +289,8 @@ class TestIpControlStep:
             "samsung_frame_art_v2.config_flow.async_get_clientsession",
             MagicMock(),
         ):
-            result = await flow.async_step_ip_control({})
+            _real_tasks(flow)
+            result = await _drive_progress(flow, await flow.async_step_ip_control({}))
         assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "ip_control"
         assert result["errors"] == {"base": key}
@@ -412,8 +434,11 @@ class TestOptionsFlow:
         ), patch.object(
             SamsungFrameArtOptionsFlow, "config_entry", entry, create=True
         ):
+            _real_tasks(flow)
             form = await flow.async_step_pair_ip_control()
-            result = await flow.async_step_pair_ip_control({})
+            result = await _drive_progress(
+                flow, await flow.async_step_pair_ip_control({})
+            )
         assert form["type"] is FlowResultType.FORM
         assert result["type"] is FlowResultType.ABORT
         assert result["reason"] == "ip_control_paired"
@@ -434,7 +459,10 @@ class TestOptionsFlow:
         ), patch.object(
             SamsungFrameArtOptionsFlow, "config_entry", entry, create=True
         ):
-            result = await flow.async_step_pair_ip_control({})
+            _real_tasks(flow)
+            result = await _drive_progress(
+                flow, await flow.async_step_pair_ip_control({})
+            )
         assert result["type"] is FlowResultType.FORM
         assert result["errors"] == {"base": "ip_control_timeout"}
         flow.hass.config_entries.async_update_entry.assert_not_called()

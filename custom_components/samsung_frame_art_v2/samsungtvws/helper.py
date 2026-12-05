@@ -9,6 +9,7 @@ SPDX-License-Identifier: LGPL-3.0
 
 import base64
 import json
+import re
 import logging
 import ssl
 from typing import Any, Dict, Optional, Union
@@ -26,8 +27,27 @@ def serialize_string(string: Union[str, bytes]) -> str:
     return base64.b64encode(string).decode("utf-8")
 
 
+_TOKEN_PATTERNS = (
+    re.compile(r"(token=)[^&\s'\"]+", re.IGNORECASE),
+    re.compile(r"(['\"]token['\"]\s*:\s*['\"])[^'\"]+", re.IGNORECASE),
+)
+
+
+def redact_tokens(value: Any) -> str:
+    """Render `value` for a log line with any pairing token masked.
+
+    Modification (ha-samsung-frame-art v3.7.1): the upstream library logged
+    the WebSocket pairing token (INFO "New token ...", the token= query in
+    the WS URL, and the ms.channel.connect payload).
+    """
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+    for pattern in _TOKEN_PATTERNS:
+        text = pattern.sub(r"\1***", text)
+    return text
+
+
 def process_api_response(response: Union[str, bytes]) -> Dict[str, Any]:
-    _LOGGING.debug("Processing API response: %s", response)
+    _LOGGING.debug("Processing API response: %s", redact_tokens(response))
     try:
         return json.loads(response)  # type:ignore[no-any-return]
     except json.JSONDecodeError as err:

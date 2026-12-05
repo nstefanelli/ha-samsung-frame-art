@@ -662,3 +662,27 @@ class TestPolling:
         coordinator._state_machine.force_state(TVPowerState.ON, source="test")
         coordinator._current_source = "PC"
         assert coordinator.current_source == "PC"
+
+
+class TestVendoredTokenRedaction:
+    """v3.7.1: the vendored samsungtvws logged the WebSocket pairing token."""
+
+    def test_redact_tokens(self) -> None:
+        from samsung_frame_art_v2.samsungtvws.helper import redact_tokens
+
+        assert "83183558" not in redact_tokens("wss://h:8002/x?name=SEE&token=83183558")
+        assert "83183558" not in redact_tokens({"data": {"token": "83183558"}})
+        assert "12345678" not in redact_tokens(b'{"data":{"token":"12345678"}}')
+        assert redact_tokens("no secrets") == "no secrets"
+
+    def test_no_log_call_formats_a_raw_token(self) -> None:
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).parent.parent / "custom_components" / "samsung_frame_art_v2"
+        offenders = []
+        for path in root.rglob("*.py"):
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"_LOG\w*\.\w+\(.*%s.*\btoken\b\)", line):
+                    offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+        assert offenders == []

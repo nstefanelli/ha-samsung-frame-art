@@ -519,12 +519,14 @@ class TestIdentityRoot:
 
         coordinator = SamsungFrameCoordinator.__new__(SamsungFrameCoordinator)
         coordinator.hass = MagicMock()
+        coordinator.entry = MagicMock(entry_id="entry-1")
         coordinator._host = OLD_HOST
         coordinator._identity_root = ST_DEVICE_ID
         coordinator._device_id = None
 
         device = SimpleNamespace(id="dev-1")
-        registry = MagicMock()
+        # Older HA: only async_get_device exists.
+        registry = MagicMock(spec=["async_get_device"])
         registry.async_get_device.return_value = device
 
         with patch(
@@ -535,6 +537,30 @@ class TestIdentityRoot:
         registry.async_get_device.assert_called_once_with(
             identifiers={(DOMAIN, ST_DEVICE_ID)}
         )
+
+    def test_device_lookup_prefers_the_entry_scoped_api(self) -> None:
+        """v3.7.1: async_get_device(identifiers=) is deprecated (HA 2027.8)."""
+        from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
+
+        coordinator = SamsungFrameCoordinator.__new__(SamsungFrameCoordinator)
+        coordinator.hass = MagicMock()
+        coordinator.entry = MagicMock(entry_id="entry-1")
+        coordinator._identity_root = ST_DEVICE_ID
+        coordinator._device_id = None
+        registry = MagicMock(
+            spec=["async_get_device", "async_get_device_by_identifier"]
+        )
+        registry.async_get_device_by_identifier.return_value = SimpleNamespace(
+            id="dev-2"
+        )
+        with patch(
+            "samsung_frame_art_v2.coordinator.dr.async_get", return_value=registry
+        ):
+            assert coordinator._get_device_id() == "dev-2"
+        registry.async_get_device_by_identifier.assert_called_once_with(
+            (DOMAIN, ST_DEVICE_ID), "entry-1"
+        )
+        registry.async_get_device.assert_not_called()
 
 
 # =========================================================================
