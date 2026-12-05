@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.3] - 2026-12-05
+
+### Fixed
+
+- **IP Control inputs past HDMI4.** The 2025 Frame (LS03FW) reports the
+  panel's own HDMI port as `HDMI5`, next to the One Connect box's HDMI1-4.
+  Source-list values `HDMI1`-`HDMI9` (and `TV`) are now IP Control inputs;
+  the TV itself rejects a port it does not have.
+
 ## [3.7.2] - 2026-12-05
 
 ### Fixed

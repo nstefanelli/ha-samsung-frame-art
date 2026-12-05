@@ -140,7 +140,7 @@ class TestParseResponse:
 
     @pytest.mark.parametrize(
         ("value", "expected"),
-        [("HDMI1", True), ("hdmi4", True), (" TV ", True), ("HDMI5", False),
+        [("HDMI1", True), ("hdmi4", True), (" TV ", True), ("HDMI5", True),
          ("KEY_HDMI1", False), ("NOOP", False), ("", False), (None, False)],
     )
     def test_input_names(self, value, expected) -> None:
@@ -729,3 +729,17 @@ class TestStaleConnectionRetry:
         with pytest.raises(IPControlUnreachable):
             await client.get_power()
         assert len(session.calls) == 1
+
+
+class TestInputNames:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("HDMI1", True), ("hdmi5", True), (" HDMI9 ", True), ("TV", True),
+         ("HDMI0", False), ("HDMI10", False), ("KEY_HDMI1", False),
+         ("NOOP", False), ("", False), (None, False)],
+    )
+    def test_is_ip_control_input(self, value, expected) -> None:
+        """v3.7.3: the 2025 Frame's panel port reports as HDMI5."""
+        from samsung_frame_art_v2.api.ip_control import is_ip_control_input
+
+        assert is_ip_control_input(value) is expected

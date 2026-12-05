@@ -29,6 +29,7 @@ import asyncio
 import itertools
 import json
 import logging
+import re
 import ssl
 from typing import Any
 
@@ -45,6 +46,10 @@ IP_CONTROL_PAIRING_TIMEOUT = 75.0
 # options source list. A source-list value equal to one of these (case
 # insensitive) is switched over IP Control instead of remote keys.
 IP_CONTROL_INPUTS = ("TV", "HDMI1", "HDMI2", "HDMI3", "HDMI4")
+# Newer Frames (e.g. the 2025 LS03FW) number past 4: the panel's own port
+# reports as HDMI5 next to the One Connect box's HDMI1-4 (v3.7.3). Accept any
+# HDMI<n>; the TV itself rejects a port it does not have (-32002 "Failed").
+_HDMI_INPUT = re.compile(r"^HDMI([1-9])$")
 
 _HEADERS = {
     "Accept": "application/json",
@@ -106,8 +111,11 @@ def ip_control_ssl_context() -> ssl.SSLContext:
 
 
 def is_ip_control_input(value: str | None) -> bool:
-    """Is a source-list value an IP Control input name (HDMI1..4, TV)?"""
-    return bool(value) and value.strip().upper() in IP_CONTROL_INPUTS
+    """Is a source-list value an IP Control input name (TV, HDMI1..HDMI9)?"""
+    if not value:
+        return False
+    name = value.strip().upper()
+    return name in IP_CONTROL_INPUTS or bool(_HDMI_INPUT.match(name))
 
 
 def parse_response(payload: Any) -> Any:
