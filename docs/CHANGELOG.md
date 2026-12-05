@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.1] - 2026-12-05
+
+### Fixed
+
+- Hassfest: declare `network` in `after_dependencies` (v3.5.0's Wake-on-LAN
+  subnet broadcast reads Home Assistant's network adapters).
+- `wakeonlan` pinned to 3.3.0, the version Home Assistant core now ships;
+  the old 3.1.0 pin conflicted with it.
+
 ## [3.5.0] - 2026-12-05
 
 ### Added — local-only mode: no SmartThings required at runtime

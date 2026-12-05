@@ -1,6 +1,9 @@
 {
   "domain": "samsung_frame_art_v2",
   "name": "Samsung Frame TV Art Mode v2",
+  "after_dependencies": [
+    "network"
+  ],
   "codeowners": [
     "@nstefanelli"
   ],
@@ -17,7 +20,7 @@
   ],
   "requirements": [
     "websockets>=13.0",
-    "wakeonlan==3.1.0"
+    "wakeonlan==3.3.0"
   ],
-  "version": "3.5.0"
+  "version": "3.5.1"
 }
