@@ -20,7 +20,9 @@ Covered here:
   version bump rather than bricking the entry,
 * collision safety when the target unique_id already exists,
 * the single identity-construction sites (`FrameTVEntity._build_unique_id`,
-  `get_device_info`, `coordinator._get_device_id`) all agreeing.
+  `get_device_info`, `coordinator._get_device_id`) all agreeing,
+* v3.7 (SmartThings removed): the stored SmartThings device id keeps rooting
+  existing entries; new entries root on the TV's REST uuid.
 """
 from __future__ import annotations
 
@@ -495,7 +497,7 @@ class TestIdentityRoot:
         hass = MagicMock()
         hass.config.path = lambda name: f"/config/{name}"
         entry = _build_entry()
-        coordinator = SamsungFrameCoordinator(hass, entry, None, None)
+        coordinator = SamsungFrameCoordinator(hass, entry)
         assert coordinator._token_file == TOKEN_PATH
 
     def test_coordinator_derives_a_token_path_when_none_is_stored(self) -> None:
@@ -509,7 +511,7 @@ class TestIdentityRoot:
             for key, value in entry.data.items()
             if key != CONF_TOKEN_FILE
         }
-        coordinator = SamsungFrameCoordinator(hass, entry, None, None)
+        coordinator = SamsungFrameCoordinator(hass, entry)
         assert coordinator._token_file == token_file_path(hass, ST_DEVICE_ID)
 
     def test_coordinator_device_lookup_uses_the_identity_root(self) -> None:
@@ -536,6 +538,81 @@ class TestIdentityRoot:
 
 
 # =========================================================================
+# v3.7 — SmartThings removed; identities of existing entries must not move
+# =========================================================================
+
+
+TV_UUID = "0a1b2c3d-0000-1111-2222-333344445555"
+
+
+class TestIdentityStableWithoutSmartThings:
+    """A v3.3-v3.6 entry keeps its SmartThings-rooted identity in v3.7."""
+
+    def test_stored_smartthings_id_still_roots_every_identity(self) -> None:
+        entry = _build_entry(version=CONFIG_ENTRY_VERSION)
+        entry.data = {
+            **entry.data,
+            # Even an entry that later gained a uuid or an IP Control token
+            # must keep its SmartThings root.
+            "tv_uuid": TV_UUID,
+            "ip_control_token": "fake-token",
+        }
+        assert identity_root(entry.data) == ST_DEVICE_ID
+        assert (
+            FrameTVEntity._build_unique_id(entry, "media_player")
+            == f"{ST_DEVICE_ID}_media_player"
+        )
+        coordinator = MagicMock()
+        coordinator.mac = None
+        assert get_device_info(coordinator, entry)["identifiers"] == {
+            (DOMAIN, ST_DEVICE_ID)
+        }
+
+    def test_new_entries_root_on_the_tv_uuid(self) -> None:
+        data = {CONF_HOST: OLD_HOST, "tv_uuid": TV_UUID}
+        assert identity_root(data) == TV_UUID
+
+    @pytest.mark.asyncio
+    async def test_current_version_entry_is_not_migrated_or_rewritten(
+        self,
+    ) -> None:
+        entry = _build_entry(version=CONFIG_ENTRY_VERSION)
+        before = dict(entry.data)
+        hass = MagicMock()
+        assert await async_migrate_entry(hass, entry) is True
+        hass.config_entries.async_update_entry.assert_not_called()
+        assert entry.data == before
+
+    @pytest.mark.asyncio
+    async def test_setup_never_rewrites_the_stored_smartthings_keys(self) -> None:
+        from samsung_frame_art_v2 import async_setup_entry
+
+        entry = _build_entry(version=CONFIG_ENTRY_VERSION)
+        before = dict(entry.data)
+        hass = MagicMock()
+        hass.data = {}
+        hass.config_entries.async_forward_entry_setups = AsyncMock()
+        with patch.object(integration, "SamsungFrameCoordinator") as cls, patch.object(
+            integration.ir, "async_delete_issue"
+        ):
+            cls.return_value.async_config_entry_first_refresh = AsyncMock()
+            assert await async_setup_entry(hass, entry) is True
+        hass.config_entries.async_update_entry.assert_not_called()
+        assert entry.data == before
+
+    def test_coordinator_device_lookup_still_uses_the_smartthings_id(self) -> None:
+        from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
+
+        hass = MagicMock()
+        hass.config.path = lambda name: f"/config/{name}"
+        coordinator = SamsungFrameCoordinator(
+            hass, _build_entry(version=CONFIG_ENTRY_VERSION)
+        )
+        assert coordinator._identity_root == ST_DEVICE_ID
+        assert coordinator._token_file == TOKEN_PATH
+
+
+# =========================================================================
 # P#16 — WebSocket pairing loss becomes a Repairs issue
 # =========================================================================
 
@@ -549,7 +626,7 @@ class TestWebSocketPairingIssue:
 
         hass = MagicMock()
         hass.config.path = lambda name: f"/config/{name}"
-        return SamsungFrameCoordinator(hass, _build_entry(), None, None)
+        return SamsungFrameCoordinator(hass, _build_entry())
 
     def test_timeout_classification(self) -> None:
         from samsung_frame_art_v2.api.websocket import _is_pairing_failure

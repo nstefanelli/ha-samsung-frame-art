@@ -10,16 +10,9 @@
   },
   "config": {
     "step": {
-      "select_device": {
-        "title": "Select TV",
-        "description": "Select your Samsung Frame TV from SmartThings.",
-        "data": {
-          "device": "TV Device"
-        }
-      },
-      "tv_network": {
-        "title": "TV Network Details",
-        "description": "Enter the local network details for {device_name}. The TV must be reachable from Home Assistant. Home Assistant reads the MAC address, model and port from the TV itself, so you can leave those blank.",
+      "user": {
+        "title": "Samsung Frame TV",
+        "description": "Enter the TV's IP address. The TV must be on and reachable from Home Assistant, with IP Remote enabled (Settings > General > Network > Expert Settings > IP Remote). Home Assistant reads the MAC address, model and port from the TV itself, so you can leave those blank.",
         "data": {
           "host": "IP Address",
           "name": "Name",
@@ -27,9 +20,16 @@
           "port": "Port (leave blank to read it from the TV)"
         }
       },
+      "ip_control": {
+        "title": "Pair IP Control",
+        "description": "IP Control lets Home Assistant switch inputs, read the current input, set volume and mute, and turn the TV off and art mode on/off reliably.\n\n1. Turn {name} on and leave art mode (the prompt does not appear in art mode).\n2. Press Submit, then select Allow on the TV within a minute.\n\nA TV keeps only one IP Control pairing: pairing again elsewhere disconnects Home Assistant. Tick Skip to set up without IP Control; you can pair later from the integration's Configure menu.",
+        "data": {
+          "skip_ip_control": "Skip for now"
+        }
+      },
       "reconfigure": {
         "title": "Reconfigure Samsung Frame TV",
-        "description": "Update network settings for your Samsung Frame TV. The SmartThings device, its entities and their history are preserved — the address is just a setting now. The TV is only contacted if you change the IP address.",
+        "description": "Update network settings for your Samsung Frame TV. The device, its entities and their history are preserved — the address is just a setting. The TV is only contacted if you change the IP address.",
         "data": {
           "host": "IP Address",
           "name": "Name",
@@ -40,45 +40,62 @@
     },
     "error": {
       "cannot_connect": "Cannot connect to TV. Make sure the TV is on and IP Remote is enabled.",
-      "wrong_device": "That address belongs to a different TV. Its MAC address does not match the SmartThings device you selected — check the IP address."
+      "wrong_device": "That address belongs to a different TV: its MAC address does not match this entry — check the IP address.",
+      "no_identity": "The TV did not report a device id or MAC address, so it cannot be identified.",
+      "ip_control_timeout": "The TV did not answer the pairing request in time. Make sure it is on and not in art mode, and select Allow on the TV.",
+      "ip_control_failed": "The TV refused IP Control pairing. Make sure IP Remote is enabled, the TV is not in art mode, and select Allow."
     },
     "abort": {
       "already_configured": "This TV is already configured.",
-      "smartthings_not_configured": "SmartThings integration is not configured. Please set up the SmartThings integration first.",
-      "smartthings_not_loaded": "SmartThings integration is not fully loaded. Please wait and try again.",
-      "no_tv_devices": "No Samsung TVs found in your SmartThings account.",
-      "all_devices_configured": "All Samsung TVs in your SmartThings account are already configured."
+      "reconfigure_successful": "The TV was reconfigured."
     }
   },
   "options": {
     "step": {
       "init": {
         "title": "Samsung Frame TV Options",
-        "description": "{smartthings_note}\n\nUpdate how often the integration polls, and the list of input sources it offers.",
+        "menu_options": {
+          "settings": "Settings",
+          "pair_ip_control": "Pair IP Control"
+        }
+      },
+      "settings": {
+        "title": "Samsung Frame TV Settings",
+        "description": "Update how often the integration polls, and the list of input sources it offers.",
         "data": {
           "update_interval": "Update interval (seconds)",
-          "source_list_text": "Source List (Name=KEY per line)",
-          "local_power_polling": "Read power state from the TV when SmartThings is unavailable"
+          "source_list_text": "Source List (Name=VALUE per line)",
+          "local_power_polling": "Read power state from the TV"
         },
         "data_description": {
-          "local_power_polling": "Local-only mode reads the TV's REST API once per update to tell on from off. Turn this off if a TV wakes up by itself; the state then only updates when you send a command.",
-          "source_list_text": "One source per line as Name=VALUE. VALUE is a key (KEY_HDMI1), a key sequence joined with + where KEY_X*N repeats a key and a bare number pauses that many ms (KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER), or NOOP to accept the source without sending anything."
+          "local_power_polling": "Reads the TV's REST API once per update to tell on from off (and, with IP Control paired, the current input and volume while it is on). Turn this off if a TV wakes up by itself; the state then only updates when you send a command.",
+          "source_list_text": "One source per line as Name=VALUE. VALUE is an IP Control input (HDMI1-HDMI4 or TV; needs IP Control pairing), a key (KEY_SOURCE), a key sequence joined with + where KEY_X*N repeats a key and a bare number pauses that many ms (KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER), or NOOP to accept the source without sending anything."
         }
+      },
+      "pair_ip_control": {
+        "title": "Pair IP Control",
+        "description": "Turn the TV on and leave art mode (the prompt does not appear in art mode). Press Submit, then select Allow on the TV within a minute.\n\nPairing replaces the TV's previous IP Control pairing; the integration reloads afterwards."
       }
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to TV. Make sure the TV is on and IP Remote is enabled.",
+      "wrong_device": "That address belongs to a different TV: its MAC address does not match this entry — check the IP address.",
+      "no_identity": "The TV did not report a device id or MAC address, so it cannot be identified.",
+      "ip_control_timeout": "The TV did not answer the pairing request in time. Make sure it is on and not in art mode, and select Allow on the TV.",
+      "ip_control_failed": "The TV refused IP Control pairing. Make sure IP Remote is enabled, the TV is not in art mode, and select Allow."
+    },
+    "abort": {
+      "ip_control_paired": "IP Control is paired. The integration is reloading."
     }
   },
   "issues": {
-    "smartthings_auth_failed": {
-      "title": "SmartThings authentication failed",
-      "description": "The SmartThings OAuth token for the Samsung Frame TV integration could not be refreshed, so cloud features (power on/off, volume, input source, device health) are degraded. Local art-mode features keep working.\n\nTo fix: reauthenticate the built-in SmartThings integration under Settings > Devices & Services > SmartThings. This issue clears automatically once SmartThings calls succeed again."
-    },
     "websocket_unauthorized": {
       "title": "Samsung Frame TV: re-authorize Home Assistant on the TV",
-      "description": "The TV at {host} keeps refusing the Home Assistant connection (it answers `ms.channel.timeOut`), which means the stored pairing token is no longer accepted. Art-mode features — artwork, matte, brightness, slideshow — stay frozen until it is re-paired. Power, volume and input source go through SmartThings and are unaffected.\n\nTo fix, with the TV on, do any one of these:\n\n1. Wait for Home Assistant's next connection attempt and accept the \"Allow HomeAssistant\" prompt on the TV.\n2. On the TV, go to Settings > General > External Device Manager > Device Connection Manager > Device List and re-allow HomeAssistant.\n3. Delete the token file `{token_file}` and restart Home Assistant to force a fresh pairing, then accept the prompt on the TV.\n\nThis issue clears automatically as soon as the TV accepts a connection again."
+      "description": "The TV at {host} keeps refusing the Home Assistant connection (it answers `ms.channel.timeOut`), which means the stored pairing token is no longer accepted. Art-mode features — artwork, matte, brightness, slideshow — stay frozen until it is re-paired. Power, volume and input source keep working over IP Control if it is paired.\n\nTo fix, with the TV on, do any one of these:\n\n1. Wait for Home Assistant's next connection attempt and accept the \"Allow HomeAssistant\" prompt on the TV.\n2. On the TV, go to Settings > General > External Device Manager > Device Connection Manager > Device List and re-allow HomeAssistant.\n3. Delete the token file `{token_file}` and restart Home Assistant to force a fresh pairing, then accept the prompt on the TV.\n\nThis issue clears automatically as soon as the TV accepts a connection again."
     },
-    "samsung_frame_no_power_evidence": {
-      "title": "Samsung Frame TV: no power evidence",
-      "description": "Home Assistant has not been able to establish whether the Samsung Frame TV panel is on, showing artwork, or dark, for several consecutive updates. SmartThings is not answering for this device and no local session is open, so the integration is deliberately not probing the TV (a probe can wake it).\n\nTo fix: check that the TV has power and network, that it still appears in the SmartThings app, and that the built-in SmartThings integration is loaded. This issue clears automatically as soon as any power evidence is available again."
+    "ip_control_unauthorized": {
+      "title": "Samsung Frame TV: re-pair IP Control",
+      "description": "The TV at {host} rejected Home Assistant's IP Control token. A TV keeps only one IP Control pairing, so this usually means something else paired with it since. Until it is re-paired, input switching to HDMI/TV inputs fails and power, volume and art mode fall back to remote keys and Wake-on-LAN.\n\nTo fix: turn the TV on and leave art mode, open Settings > Devices & Services > Samsung Frame TV Art Mode v2 > Configure > Pair IP Control, and select Allow on the TV. This issue clears when the integration reloads with the new pairing."
     }
   },
   "entity": {

@@ -6,8 +6,8 @@ different schemes across seven files, several of which hid the entity exactly
 when the user needed it (P#7). Two bases replace all of it:
 
 * `FrameTVEntity` — anything whose value survives a dead local WebSocket
-  (power, source, diagnostics). Available whenever *either* evidence source
-  is usable, because an unavailable entity is silently skipped by service
+  (power, source, diagnostics). Available whenever the coordinator's last
+  update succeeded (a silent REST read serves the last state, not a failure), because an unavailable entity is silently skipped by service
   calls (P#2) and that is what made a misreported TV unrecoverable from HA.
 * `FrameTVArtEntity` — anything whose value comes from the art WebSocket and
   freezes when it dies (artwork, matte, brightness, slideshow, ambient).
@@ -28,7 +28,7 @@ from .core.errors import CommandError
 
 
 class FrameTVEntity(CoordinatorEntity[SamsungFrameCoordinator]):
-    """Base for entities backed by cloud truth (or anything cached)."""
+    """Base for entities backed by power truth (or anything cached)."""
 
     # NOTE: no `_attr_name` here. Setting it — even to None — short-circuits
     # `Entity._name_internal()` before it ever looks at the translation key,
@@ -56,7 +56,8 @@ class FrameTVEntity(CoordinatorEntity[SamsungFrameCoordinator]):
         THE single construction site for entity identity, and the reason the
         v3.3 re-rooting (D4/P#4) was a two-line change here plus a migration:
         the `key` half doubles as the translation key and must never change,
-        only the prefix moved from the IP to the SmartThings device id.
+        only the prefix moved from the IP to the SmartThings device id (and,
+        for entries created since v3.7, the TV's REST uuid — `identity_root`).
 
         Must agree exactly with `async_migrate_entry`, which rewrote the
         registry to these ids.
@@ -72,10 +73,7 @@ class FrameTVEntity(CoordinatorEntity[SamsungFrameCoordinator]):
         WS-gated entity cannot be used to recover the very state that killed
         the WS.
         """
-        return (
-            self.coordinator.smartthings_enabled
-            or self.coordinator.last_update_success
-        )
+        return self.coordinator.last_update_success
 
     async def _async_command(self, coro) -> None:
         """Run a coordinator command, surfacing failures to the service call.

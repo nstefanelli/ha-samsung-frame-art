@@ -21,26 +21,40 @@ CONF_SMARTTHINGS_DEVICE_ID = "smartthings_device_id"
 # Captured off the TV's REST endpoint by the config flow (P#30).
 CONF_MODEL = "model"
 CONF_SW_VERSION = "sw_version"
+# Legacy (<= v3.6): the SmartThings config entry the TV was bound to. Still
+# present in old entries, ignored since v3.7.
 CONF_SMARTTHINGS_ENTRY_ID = "smartthings_entry_id"
-# Local-only mode (v3.5): read the TV's own REST PowerState as power evidence
-# when SmartThings is unavailable. Option, default on.
+# Identity root for entries created since v3.7 (no SmartThings): the TV's own
+# REST `duid` without its "uuid:" prefix (falls back to the Wi-Fi MAC).
+CONF_TV_UUID = "tv_uuid"
+# Samsung IP Control (port 1516) access token, from the pairing prompt (v3.7).
+CONF_IP_CONTROL_TOKEN = "ip_control_token"
+# Read the TV's own REST PowerState as power evidence. Option, default on.
 CONF_LOCAL_POWER_POLLING = "local_power_polling"
 
 
 def identity_root(entry_data: Mapping[str, Any]) -> str:
     """The stable root of every identity this integration publishes (D4/P#4).
 
-    Since v3.3 the config-entry unique_id, the device-registry identifiers and
-    all entity unique_ids hang off the SmartThings device id, which survives a
-    DHCP lease change; the IP does not, and re-rooting on it orphaned all 24
-    entities whenever the TV moved.
+    The config-entry unique_id, the device-registry identifiers and all
+    entity unique_ids hang off this value, which must survive a DHCP lease
+    change; the IP does not, and re-rooting on it orphaned every entity
+    whenever the TV moved. In order:
 
-    The host fallback is not dead code: `async_migrate_entry` deliberately
-    leaves an entry that has no SmartThings device id on host-based ids (a
-    hard failure there would take the TV out of Home Assistant entirely), so
-    this must return the same root the migration chose.
+    1. `smartthings_device_id` — entries created v3.3-v3.6. SmartThings
+       support is gone (v3.7) but the stored id is still the root of those
+       entries' identities, so it is read and NEVER rewritten.
+    2. `tv_uuid` — entries created since v3.7: the TV's REST `duid`.
+    3. the host — `async_migrate_entry` deliberately leaves a pre-v3.3 entry
+       without a SmartThings device id on host-based ids (a hard failure
+       there would take the TV out of Home Assistant entirely), so this must
+       return the same root the migration chose.
     """
-    return entry_data.get(CONF_SMARTTHINGS_DEVICE_ID) or entry_data[CONF_HOST]
+    return (
+        entry_data.get(CONF_SMARTTHINGS_DEVICE_ID)
+        or entry_data.get(CONF_TV_UUID)
+        or entry_data[CONF_HOST]
+    )
 
 
 def token_file_path(hass: Any, identity: str) -> str:
@@ -97,15 +111,6 @@ BACKOFF_MAX_DELAY = 60.0
 BACKOFF_MULTIPLIER = 2.0
 BACKOFF_JITTER = 0.25
 
-# SmartThings retry configuration
-ST_MAX_RETRIES = 2
-ST_MIN_STATUS_INTERVAL = 10.0
-
-# SmartThings device health (/devices/{id}/health) cache TTL. Health tells us
-# whether the cloud actually has contact with the TV; status endpoints keep
-# serving stale values while the device is OFFLINE.
-ST_HEALTH_CACHE_TTL = 60.0
-
 # MAC auto-discovery (for WoL) retry interval when the TV REST API
 # doesn't answer while the TV is on
 MAC_DISCOVERY_RETRY_INTERVAL = 300.0
@@ -122,32 +127,13 @@ OFF_UPDATE_INTERVAL = 60
 # below POWER_TRANSITION_TIMEOUT.
 TRANSITIONAL_UPDATE_INTERVAL = 5
 
-# --- v3.3 evidence classification (D1) -----------------------------------
-# A SmartThings capability value is only a usable discriminator while it is
-# recent. `tvChannelName` in particular goes stale for months on some models.
-ST_EVIDENCE_MAX_AGE = 120.0
-# powerConsumptionReport is published on a ~15 minute cadence, so it needs a
-# wider window than the instantaneous capabilities.
-ST_POWER_REPORT_MAX_AGE = 1200.0
-# Watts below which a Frame is genuinely dark (art mode draws tens of watts).
-ST_DARK_POWER_THRESHOLD_W = 2.0
+# --- evidence bookkeeping ------------------------------------------------
 # How long a POSITIVE art-panel sighting stays usable as "the panel is lit
 # right now" (C1). This is only a backstop: any subsequent observation that
 # fails to see a lit art panel revokes the confirmation immediately, so the
 # age limit matters solely when observations stop arriving at all. Two OFF
 # polls is the shortest window that cannot expire on a healthy TV.
 ART_CONFIRMATION_MAX_AGE = max(120.0, OFF_UPDATE_INTERVAL * 2)
-# Forced (cache- and backoff-bypassing) health re-reads are rate limited while
-# the coordinator is trying to escape UNKNOWN/STANDBY, so recovery does not
-# generate the load that prevents recovery (C#5).
-FORCED_HEALTH_MIN_INTERVAL = 15.0
-FORCED_HEALTH_MIN_POLLS = 2
-# A stable OFF/STANDBY reading is served from cache for this many consecutive
-# polls while SmartThings is merely unreadable, before failing (S#4).
-ST_UNREADABLE_GRACE_POLLS = 3
-# Consecutive "no power evidence at all" polls before a Repairs issue is
-# raised instead of staying silently unavailable forever (C#5).
-NO_EVIDENCE_ISSUE_THRESHOLD = 10
 # Consecutive `ms.channel.timeOut` / `ms.channel.unauthorized` handshake
 # rejections before the WebSocket pairing is declared lost and a Repairs issue
 # is raised (P#16). Three is enough to rule out a one-off busy TV.
@@ -165,67 +151,26 @@ DEFAULT_SLIDESHOW_DURATION = 15
 DEFAULT_SLIDESHOW_SHUFFLE = True
 DEFAULT_SLIDESHOW_CATEGORY = 2  # my pictures
 
-# Default source list - Art Mode is treated as a source
+# Default source list - Art Mode is treated as a source. Since v3.7 the
+# HDMI/TV values are IP Control input names (inputSourceControl); they need a
+# paired IP Control token. Key values (KEY_...), `+` key sequences and NOOP
+# still work as before (v3.6).
 DEFAULT_SOURCE_LIST = {
     "Art Mode": "ART_MODE",
-    "TV": "KEY_TV",
-    "HDMI 1": "KEY_HDMI1",
-    "HDMI 2": "KEY_HDMI2",
-    "HDMI 3": "KEY_HDMI3",
-    "HDMI 4": "KEY_HDMI4",
-}
-
-# SmartThings source mapping (ST source ID -> display name)
-# Older Frame TVs may use different formats for HDMI sources
-ST_SOURCE_MAP = {
-    # Standard format (newer TVs) - supports HDMI1-6
-    "HDMI1": "HDMI 1",
-    "HDMI2": "HDMI 2",
-    "HDMI3": "HDMI 3",
-    "HDMI4": "HDMI 4",
-    "HDMI5": "HDMI 5",
-    "HDMI6": "HDMI 6",
-    # Alternate formats (older TVs)
-    "HDMI 1": "HDMI 1",
-    "HDMI 2": "HDMI 2",
-    "HDMI 3": "HDMI 3",
-    "HDMI 4": "HDMI 4",
-    "HDMI 5": "HDMI 5",
-    "HDMI 6": "HDMI 6",
-    "hdmi1": "HDMI 1",
-    "hdmi2": "HDMI 2",
-    "hdmi3": "HDMI 3",
-    "hdmi4": "HDMI 4",
-    "hdmi5": "HDMI 5",
-    "hdmi6": "HDMI 6",
-    "HDMI-1": "HDMI 1",
-    "HDMI-2": "HDMI 2",
-    "HDMI-3": "HDMI 3",
-    "HDMI-4": "HDMI 4",
-    "HDMI-5": "HDMI 5",
-    "HDMI-6": "HDMI 6",
-    # TV sources
-    "digitalTv": "TV",
-    "dtv": "TV",
     "TV": "TV",
-}
-
-# Reverse map (display name -> ST source ID for commands)
-ST_SOURCE_REVERSE_MAP = {
     "HDMI 1": "HDMI1",
     "HDMI 2": "HDMI2",
     "HDMI 3": "HDMI3",
     "HDMI 4": "HDMI4",
-    "HDMI 5": "HDMI5",
-    "HDMI 6": "HDMI6",
-    "TV": "digitalTv",
 }
-
-# SmartThings commands
-ST_COMMAND_SET_SOURCE = {
-    "capability": "mediaInputSource",
-    "command": "setInputSource",
-}
+ART_MODE_SOURCE = "Art Mode"
+# select_source over IP Control: inputSourceControl answers "Method not
+# found" while the panel is in art mode and for ~2 s after leaving it.
+IP_CONTROL_INPUT_RETRY_INTERVAL = 0.5
+IP_CONTROL_INPUT_RETRY_TIMEOUT = 6.0
+# IP Control power-on is only worth trying when the TV's network is awake
+# (it answered REST in the last update); from deep sleep only WoL works.
+IP_CONTROL_POWER_ON_TIMEOUT = 2.0
 
 # Device trigger types
 TRIGGER_ART_MODE_ON = "art_mode_on"
@@ -317,10 +262,10 @@ PANEL_STATE_DARK = "dark"
 PANEL_STATE_UNKNOWN = "unknown"
 
 # power_source_of_truth values
-POWER_SOURCE_SMARTTHINGS = "smartthings"
 POWER_SOURCE_WEBSOCKET = "websocket"
 POWER_SOURCE_CACHED = "cached"
 POWER_SOURCE_LOCAL = "local_rest"
+POWER_SOURCE_IP_CONTROL = "ip_control"
 
 # App IDs (verified for Samsung Frame TVs)
 APPS = {

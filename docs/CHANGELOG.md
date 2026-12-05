@@ -6,6 +6,94 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-05
+
+### Breaking
+
+- **SmartThings support is removed.** The integration no longer depends on
+  the built-in SmartThings integration (`dependencies` dropped from the
+  manifest, `iot_class` is now `local_polling`), and never reads or commands
+  the cloud. Power truth comes from the TV's own REST API (v3.5 local-only
+  mode, now the only mode); power, art mode, inputs and volume go through
+  Samsung **IP Control** (below).
+- **Re-pair once for IP Control.** Existing entries keep working unpaired
+  (keys, held KEY_POWER, Wake-on-LAN, last-selected source), but input
+  switching to HDMI/TV, reading the current input, absolute volume and
+  reliable power-off need IP Control: Configure > **Pair IP Control** with
+  the TV on and out of art mode, then Allow on the TV. A TV keeps only ONE
+  IP Control token — pairing it elsewhere disconnects Home Assistant (a
+  Repairs issue then asks you to re-pair).
+- **Options syntax.** Source values `HDMI1`-`HDMI4` and `TV` now mean an IP
+  Control input switch; the default list for new entries is
+  `TV=TV`, `HDMI 1=HDMI1` … `HDMI 4=HDMI4`. An entry that never saved its
+  options picks up the new defaults (the old `KEY_HDMIx` values were ignored
+  by recent Frames anyway). An `HDMIx` value without IP Control fails with
+  an error instead of silently doing nothing. v3.6 values — single keys,
+  `+` key sequences, `NOOP` — are unchanged.
+- The options flow is now a menu: **Settings** (interval, source list, REST
+  power read) and **Pair IP Control**.
+- Adding a new TV no longer asks for a SmartThings device: enter the IP; the
+  TV's REST API supplies MAC, model and its unique id.
+- Removed: `media_player` / sensor attribute `smartthings_enabled` (replaced
+  by `ip_control_paired`), diagnostics `smartthings_enabled` / `local_only`,
+  the `smartthings_auth_failed` and `samsung_frame_no_power_evidence`
+  Repairs issues, power source `smartthings`, the SmartThings state-machine
+  events.
+
+### Added — Samsung IP Control (port 1516)
+
+Measured live on a 2022 Frame (QN65LS03BAFXZA): `POST https://<tv>:1516/`
+with a JSON-RPC 2.0 body (needs `Accept: application/json`; self-signed
+certificate, 1024-bit DHE → `SECLEVEL=0`), one token per TV from
+`createAccessToken` + an Allow prompt, every call carrying `AccessToken`.
+Reachable across VLANs, unlike the 8002 WebSocket.
+
+- New `api/ip_control.py`: async client on Home Assistant's aiohttp
+  session, one request in flight per TV, 5 s timeouts (75 s pairing), typed
+  errors — Unauthorized (bare `{"code":-32700}` / `-32010`),
+  MethodUnavailable (`-32601`), CommandFailed (`-32002`), Unreachable. The
+  token is never logged and is redacted from diagnostics.
+- Config flow: host → REST identity → **Pair IP Control** step (skippable).
+- **Power on**: confirmed art panel → `artModeOff`; otherwise `powerOn`
+  when the TV's network answered the last REST read, and always
+  Wake-on-LAN (from deep sleep port 1516 is down too; WoL wakes to the last
+  input).
+- **Power off**: `powerOff` (standby in <2 s, no bounce); the held KEY_POWER
+  stays as the fallback.
+- **Art mode**: absolute `artModeControl` on a lit panel; KEY_POWER toggle
+  as the fallback.
+- **select_source** for `HDMI1`-`HDMI4`/`TV`: leaves art mode first
+  (`inputSourceControl` is "Method not found" in art mode and for ~2 s
+  after), retries every 0.5 s for up to 6 s, then switches. A port with
+  nothing connected is reported as such. A bare input name (`HDMI2`) is
+  accepted by the service too.
+- **Current source** is read from the TV (`getTVStates`, one call per
+  update while REST says `on`, which also gives volume and mute) and mapped
+  back to the source-list name (`HDMI2` → "Matrix"); unmapped inputs show
+  raw. The same update reads `artModeControl`, so art vs. input is known
+  without the art WebSocket.
+- **Volume / mute**: `directVolumeControl` / `muteControl`.
+- A rejected token raises the `ip_control_unauthorized` Repairs issue and
+  every command falls back until you re-pair (which reloads the entry).
+
+### Identity
+
+Unique ids and device identifiers of existing entries are **unchanged**:
+`identity_root()` still reads the stored `smartthings_device_id` of
+v3.3-v3.6 entries (never rewritten; no config-entry migration). New entries
+root on the TV's REST `duid` (`tv_uuid`, MAC as fallback). Old
+`smartthings_entry_id` keys stay in entry data, ignored.
+
+### Transport invariants
+
+Port 1516 is only polled right after the REST read said `on` in the same
+update — never while REST is silent or in standby, never mid power-off.
+CLAUDE.md is rewritten around the local transports.
+
+Tests: SmartThings-only suites removed (`test_smartthings_status.py`,
+health / classifier / entry-resolution classes); new
+`tests/test_ip_control_v37.py`; 428 tests.
+
 ## [3.6.0] - 2026-12-05
 
 ### Added — input switching without SmartThings

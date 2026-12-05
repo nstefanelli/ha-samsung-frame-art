@@ -91,7 +91,7 @@ from .samsungtvws.exceptions import ConnectionFailure, HttpApiError, ResponseErr
 
 _LOGGER = logging.getLogger(__name__)
 
-# Failures that mean "the TV or the cloud let us down", never "the user typed
+# Failures that mean "the TV let us down", never "the user typed
 # something wrong" (P#9).
 INFRASTRUCTURE_ERRORS = (
     OSError,
@@ -266,7 +266,7 @@ class FrameTVMediaPlayer(FrameTVEntity, MediaPlayerEntity):
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Mute or unmute."""
-        # Absolute set (SmartThings mute/unmute), NOT a blind KEY_MUTE
+        # Absolute set (IP Control muteControl), NOT a blind KEY_MUTE
         # toggle - "ensure muted" automations must converge, not flip.
         try:
             await self.coordinator.async_set_mute(mute)
@@ -276,13 +276,12 @@ class FrameTVMediaPlayer(FrameTVEntity, MediaPlayerEntity):
     async def async_set_volume_level(self, volume: float) -> None:
         """Set volume level (0-1).
 
-        Uses SmartThings API if available, otherwise falls back to
-        approximating with volume up/down keys.
+        Uses IP Control directVolumeControl when paired, otherwise falls back
+        to approximating with volume up/down keys.
         """
         target_volume = int(volume * 100)
 
-        # Try SmartThings API first
-        if self.coordinator.smartthings_enabled:
+        if self.coordinator.ip_control_paired:
             if await self.coordinator.async_set_volume_level(target_volume):
                 return
 
@@ -291,7 +290,7 @@ class FrameTVMediaPlayer(FrameTVEntity, MediaPlayerEntity):
         if current_vol is None:
             raise HomeAssistantError(
                 "Cannot set an absolute volume level: the current volume is "
-                "unknown and SmartThings is unavailable. Use volume_up / "
+                "unknown and IP Control is not paired. Use volume_up / "
                 "volume_down instead."
             )
 
@@ -326,7 +325,7 @@ class FrameTVMediaPlayer(FrameTVEntity, MediaPlayerEntity):
             "power_source_of_truth": coordinator.power_source_of_truth,
             "pending_command": coordinator.pending_command,
             "local_data_stale": bool(data.get(ATTR_LOCAL_DATA_STALE, False)),
-            "smartthings_enabled": coordinator.smartthings_enabled,
+            "ip_control_paired": coordinator.ip_control_paired,
         }
         if coordinator.current_artwork:
             attrs["current_artwork"] = coordinator.current_artwork.get("content_id")
@@ -653,7 +652,7 @@ SERVICE_DEFINITIONS: dict[str, tuple[vol.Schema, ServiceHandler]] = {
         _svc_set_slideshow,
     ),
     SERVICE_SELECT_SOURCE: (
-        # Any string: the coordinator serves dynamic SmartThings sources.
+        # Any string: a source-list name, or a bare IP Control input (HDMI2).
         _schema({vol.Required("source"): cv.string}),
         _svc_select_source,
     ),

@@ -137,6 +137,8 @@ def build_entry(mac: str | None = DEFAULT_TEST_MAC) -> MagicMock:
         "name": "Test Frame TV",
         "port": 8002,
         "mac": mac,
+        # A v3.3-v3.6 entry: the stored SmartThings device id is still its
+        # identity root (v3.7 keeps reading it, never rewrites it).
         "smartthings_device_id": "device-1",
         "smartthings_entry_id": "st-entry-1",
     }
@@ -199,20 +201,15 @@ def build_hass() -> MagicMock:
     return hass
 
 
-def build_coordinator(mac: str | None = DEFAULT_TEST_MAC, *, online: bool = False):
-    """Create a coordinator wired to a MagicMock SmartThings client.
+def build_coordinator(mac: str | None = DEFAULT_TEST_MAC, *, ip_control=None):
+    """Create a coordinator (v3.7: no SmartThings).
 
-    `online=True` reproduces test_review_fixes.py's variant, which further
-    stubs `async_is_online` to return `True` (its tests are about auth
-    fall-through and rely on that shortcut so they don't also have to fake a
-    health check).
+    `ip_control` (e.g. a MagicMock with AsyncMock methods) is installed as
+    the IP Control client, which makes the coordinator "paired".
     """
     from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
 
-    coordinator = SamsungFrameCoordinator(
-        build_hass(), build_entry(mac=mac), st_data=object(), st_entry_id="st-entry-1"
-    )
-    coordinator._st_client = MagicMock()
-    if online:
-        coordinator._st_client.async_is_online = AsyncMock(return_value=True)
+    coordinator = SamsungFrameCoordinator(build_hass(), build_entry(mac=mac))
+    if ip_control is not None:
+        coordinator._ip_control = ip_control
     return coordinator

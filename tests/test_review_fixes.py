@@ -17,14 +17,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from samsung_frame_art_v2.const import (
     ArtModeStatus,
     TVState,
 )
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
-from samsung_frame_art_v2.core.errors import AuthenticationError, CommandError
+from samsung_frame_art_v2.core.errors import CommandError
 from samsung_frame_art_v2.core.state_machine import StateEvent, TVPowerState
 
 from .conftest import build_coordinator, build_entry, build_hass
@@ -33,104 +32,19 @@ _build_entry = build_entry
 _build_hass = build_hass
 
 
-def _build_coordinator() -> SamsungFrameCoordinator:
-    return build_coordinator(online=True)
+def _build_coordinator(ip_control=None) -> SamsungFrameCoordinator:
+    coordinator = build_coordinator(ip_control=ip_control)
+    # Never let a test's update path reach the network.
+    coordinator._async_read_local_power_state = AsyncMock(return_value=None)
+    return coordinator
 
 
-class TestAuthFallThrough:
-    """A1: AuthenticationError must trigger fallbacks, not kill them."""
-
-    @pytest.mark.asyncio
-    async def test_power_on_auth_error_falls_through_to_wol(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_client.power_on = AsyncMock(
-            side_effect=AuthenticationError("401")
-        )
-        # async_power_on() ends with async_request_refresh(); with the real
-        # (unshimmed) DataUpdateCoordinator/Debouncer that refresh actually
-        # runs inline and would otherwise try a real WS connect through the
-        # same shared `hass.async_add_executor_job` mock this test asserts
-        # on. Keep that refresh's WS attempt out of the way.
-        coordinator._ws_manager.connect = AsyncMock(return_value=False)
-
-        await coordinator.async_power_on()
-
-        coordinator.hass.async_add_executor_job.assert_awaited_once_with(
-            coordinator._send_wol, []
-        )
-
-    @pytest.mark.asyncio
-    async def test_power_off_auth_error_falls_through_to_key_power(self) -> None:
-        """An ST auth failure must still reach the KEY_POWER fallback.
-
-        v3.3 note: the fallback now requires a WS-confirmed fully-on TV
-        (`art_mode_status == OFF`), because from art or the ambiguous
-        off-or-art STANDBY, KEY_POWER turns the panel ON. This test is about
-        the auth fall-through, so it starts from a confirmed ON.
-        """
-        from samsung_frame_art_v2.core.state_machine import TVPowerState
-
-        coordinator = _build_coordinator()
-        coordinator._state_machine.force_state(TVPowerState.ON, source="test")
-        coordinator._st_client.power_off = AsyncMock(
-            side_effect=AuthenticationError("401")
-        )
-        coordinator._ws_manager = MagicMock()
-        coordinator._ws_manager.is_connected = True
-        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
-        coordinator._ws_manager.disconnect = AsyncMock()
-
-        await coordinator.async_power_off()
-
-        coordinator._ws_manager.send_key.assert_awaited_once_with("KEY_POWER")
-
-    @pytest.mark.asyncio
-    async def test_update_auth_error_creates_repair_and_warns_once(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_client.async_is_online = AsyncMock(
-            side_effect=AuthenticationError("401")
-        )
-        coordinator._ws_manager = MagicMock()
-        coordinator._ws_manager.is_connected = True
-        coordinator._ws_manager.disconnect = AsyncMock()
-        coordinator._art_api = None
-        coordinator._async_discover_mac = AsyncMock()
-
-        with patch(
-            "samsung_frame_art_v2.coordinator.ir.async_create_issue"
-        ) as create_issue:
-            with pytest.raises(UpdateFailed):
-                await coordinator._async_update_data()
-            with pytest.raises(UpdateFailed):
-                await coordinator._async_update_data()
-
-        create_issue.assert_called_once()  # once per streak, not per poll
-        assert coordinator._st_auth_failed is True
-
-    @pytest.mark.asyncio
-    async def test_auth_recovery_clears_repair(self) -> None:
-        """v3.3 (S#6): the issue clears on POSITIVE evidence only.
-
-        "No exception was raised" also happens when every call short-circuits
-        on backoff and runtime_data answers, which made the issue flap while
-        auth was genuinely dead. `last_success_time` only advances on a
-        parseable 2xx, so the test now supplies one.
-        """
-        coordinator = _build_coordinator()
-        coordinator._st_auth_failed = True
-        coordinator._st_client.last_success_time = 1234.5
-        coordinator._st_client.async_is_online = AsyncMock(return_value=True)
-        coordinator._st_client.get_device_status = AsyncMock(
-            return_value={"switch": "off", "tvChannelName": ""}
-        )
-
-        with patch(
-            "samsung_frame_art_v2.coordinator.ir.async_delete_issue"
-        ) as delete_issue:
-            await coordinator._async_update_data()
-
-        delete_issue.assert_called_once()
-        assert coordinator._st_auth_failed is False
+def _ip_control_mock() -> MagicMock:
+    client = MagicMock()
+    for name in ("set_power", "set_art_mode", "set_input", "set_mute",
+                 "set_volume", "get_art_mode", "get_tv_states"):
+        setattr(client, name, AsyncMock())
+    return client
 
 
 class TestTriggerIntegrity:
@@ -190,7 +104,6 @@ class TestPowerOffRevert:
     async def test_failed_power_off_reverts_state(self) -> None:
         coordinator = _build_coordinator()
         coordinator._state_machine.force_state(TVPowerState.ON, source="test")
-        coordinator._st_client.power_off = AsyncMock(return_value=False)
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = False
         # C18: the KEY_POWER fallback now gates on the remote channel.
@@ -205,18 +118,16 @@ class TestPowerOffRevert:
 
 
 class TestArtModeExitCheck:
-    """B4: set_input_source failure must not be treated as success."""
+    """B4: leaving art without IP Control is KEY_POWER on the remote channel."""
 
     @pytest.mark.asyncio
-    async def test_failed_input_source_falls_through_to_key_power(self) -> None:
+    async def test_unpaired_exit_art_uses_key_power(self) -> None:
         coordinator = _build_coordinator()
         coordinator._state_machine.force_state(TVPowerState.ART_MODE, source="test")
         # The exit-art-mode path requires a panel POSITIVELY confirmed to be
         # lit and showing art: a merely remembered ART_MODE means "art or
         # dark" and now takes the real power-on branch instead.
         coordinator._art_confirmed_at = time.time()
-        coordinator._st_input_source = "HDMI3"
-        coordinator._st_client.set_input_source = AsyncMock(return_value=False)
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = True
         coordinator._ws_manager.send_key = AsyncMock(return_value=True)
@@ -228,52 +139,50 @@ class TestArtModeExitCheck:
 
 
 class TestWsFailHonesty:
-    """C1: WS connect failure with no SmartThings truth => UpdateFailed."""
+    """C1: no power evidence => no connect attempt, and no failure count."""
 
     @pytest.mark.asyncio
-    async def test_ws_fail_no_st_raises_update_failed(self) -> None:
+    async def test_silent_tv_is_never_connected_to(self) -> None:
         coordinator = _build_coordinator()
-        coordinator._st_client = None
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = False
         coordinator._ws_manager.connect = AsyncMock(return_value=False)
         coordinator._ws_manager.disconnect = AsyncMock()
 
-        with pytest.raises(UpdateFailed):
-            await coordinator._async_update_data()
+        data = await coordinator._async_update_data()
 
+        assert data["local_data_stale"] is True
         coordinator._ws_manager.connect.assert_not_awaited()
         assert coordinator.connection_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_ws_fail_after_rest_on_publishes_rest_truth(self) -> None:
+        coordinator = _build_coordinator()
+        coordinator._async_read_local_power_state = AsyncMock(return_value="on")
+        coordinator._ws_manager = MagicMock()
+        coordinator._ws_manager.is_connected = False
+        coordinator._ws_manager.connect = AsyncMock(return_value=False)
+        coordinator._ws_manager.disconnect = AsyncMock()
+
+        data = await coordinator._async_update_data()
+
+        coordinator._ws_manager.connect.assert_awaited_once()
+        assert data["tv_state"] == TVState.ON
+        assert data["local_data_stale"] is True
 
 
 class TestCacheClearing:
     """C2: art caches cleared when TV is off."""
 
     @pytest.mark.asyncio
-    async def test_st_off_clears_art_caches(self) -> None:
-        """v3.3 (D1): only a CONFIRMED dark panel invalidates art data.
-
-        A bare `switch=off` now classifies as AMBIGUOUS and holds the caches
-        (clearing them destroyed the only source that could contradict a
-        misread) — see
-        `test_power_truth_v33.py::test_ambiguous_off_never_clears_art_caches`.
-        Confirmed dark still clears, which is what this test now feeds.
-        """
-        from datetime import datetime, timezone
-
+    async def test_confirmed_off_clears_art_caches(self) -> None:
+        """Only a CONFIRMED dark panel (REST standby) invalidates art data."""
         coordinator = _build_coordinator()
         coordinator._artwork_list = [{"content_id": "a"}]
         coordinator._current_artwork = {"content_id": "a"}
         coordinator._art_brightness = 50
-        coordinator._st_client.get_device_status = AsyncMock(
-            return_value={
-                "switch": "off",
-                "tvChannelName": "",
-                "power_consumption": 0.4,
-                "_power_consumption_timestamp": datetime.now(
-                    timezone.utc
-                ).isoformat(),
-            }
+        coordinator._async_read_local_power_state = AsyncMock(
+            return_value="standby"
         )
 
         await coordinator._async_update_data()
@@ -303,23 +212,21 @@ class TestAbsoluteMute:
     """E1: async_set_mute is an absolute set."""
 
     @pytest.mark.asyncio
-    async def test_mute_uses_smartthings_absolute_commands(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_client.mute = AsyncMock(return_value=True)
-        coordinator._st_client.unmute = AsyncMock(return_value=True)
+    async def test_mute_uses_ip_control_absolute_commands(self) -> None:
+        client = _ip_control_mock()
+        coordinator = _build_coordinator(ip_control=client)
 
         await coordinator.async_set_mute(True)
-        coordinator._st_client.mute.assert_awaited_once()
+        client.set_mute.assert_awaited_once_with(True)
         assert coordinator.is_muted is True
 
         await coordinator.async_set_mute(False)
-        coordinator._st_client.unmute.assert_awaited_once()
+        client.set_mute.assert_awaited_with(False)
         assert coordinator.is_muted is False
 
     @pytest.mark.asyncio
     async def test_mute_toggle_fallback_noops_when_already_in_state(self) -> None:
         coordinator = _build_coordinator()
-        coordinator._st_client = None
         coordinator._is_muted = True
         coordinator._ws_manager = MagicMock()
         coordinator._ws_manager.is_connected = True
@@ -328,29 +235,6 @@ class TestAbsoluteMute:
         await coordinator.async_set_mute(True)
 
         coordinator._ws_manager.send_key.assert_not_awaited()
-
-
-class TestSmartThingsBackoffEnforced:
-    """E3: read paths respect backoff; commands bypass it."""
-
-    @pytest.mark.asyncio
-    async def test_status_skipped_in_backoff_commands_pass(self) -> None:
-        from samsung_frame_art_v2.api.smartthings import (
-            SmartThingsClient,
-            SmartThingsConfig,
-        )
-
-        client = SmartThingsClient(
-            _build_hass(), SmartThingsConfig(device_id="d", entry_id="e")
-        )
-        client._request = AsyncMock(return_value={"components": {"main": {}}})
-        client._backoff.record_failure()  # activates backoff
-
-        assert await client.get_device_status() is None
-        client._request.assert_not_awaited()
-
-        await client.execute_command("switch", "on")
-        client._request.assert_awaited()  # commands are NOT gated
 
 
 class TestVendoredArtPatches:
@@ -451,7 +335,6 @@ class TestSelectFixes:
     def _select_coordinator(self) -> MagicMock:
         coordinator = MagicMock()
         coordinator.last_update_success = True
-        coordinator.smartthings_enabled = True
         coordinator.is_connected = True
         coordinator.current_artwork = {
             "content_id": "a",
@@ -475,15 +358,12 @@ class TestSelectFixes:
         select = FrameTVMatteTypeSelect(coordinator, _build_entry())
         assert select.available is True
 
-        coordinator.last_update_success = False
-        assert select.available is True
-
         coordinator.is_connected = False
         assert select.available is False
 
         # ...and with no evidence source at all it is unavailable regardless.
         coordinator.is_connected = True
-        coordinator.smartthings_enabled = False
+        coordinator.last_update_success = False
         assert select.available is False
 
     def test_matte_and_filter_read_new_keys(self) -> None:
@@ -520,7 +400,9 @@ class TestTranslations:
         strings = json.loads((base / "strings.json").read_text())
         translations = json.loads((base / "translations" / "en.json").read_text())
         assert strings == translations
-        assert "smartthings_auth_failed" in strings["issues"]
+        # v3.7: SmartThings issues are gone, IP Control has its own.
+        assert "smartthings_auth_failed" not in strings["issues"]
+        assert "ip_control_unauthorized" in strings["issues"]
         # v3.3 P#17: the entity block is no longer dead — every entity has
         # has_entity_name + a translation key, so its name lives here. It was
         # removed in v3.2 precisely because nothing referenced it.
@@ -533,8 +415,10 @@ class TestTranslations:
             "switch",
         }
         assert "services" in strings  # P#29: services were untranslatable
-        # P#29: async_step_user never shows a form.
-        assert "user" not in strings["config"]["step"]
+        # v3.7: the user step is the host form, then IP Control pairing.
+        assert {"user", "ip_control", "reconfigure"} <= set(
+            strings["config"]["step"]
+        )
 
 
 class TestReviewOfReviewFixes:
@@ -579,48 +463,6 @@ class TestReviewOfReviewFixes:
         await manager.disconnect()
 
         assert events == [False]
-
-    @pytest.mark.asyncio
-    async def test_forced_health_check_bypasses_backoff(self) -> None:
-        """async_power_on's force=True health check must see through backoff."""
-        from samsung_frame_art_v2.api.smartthings import (
-            SmartThingsClient,
-            SmartThingsConfig,
-        )
-
-        client = SmartThingsClient(
-            _build_hass(), SmartThingsConfig(device_id="d", entry_id="e")
-        )
-        client._request = AsyncMock(return_value={"state": "OFFLINE"})
-        client._backoff.record_failure()  # backoff active
-
-        assert await client.get_device_health() is None  # unforced: gated
-        assert await client.get_device_health(force=True) == "OFFLINE"
-
-    @pytest.mark.asyncio
-    async def test_select_source_auth_error_falls_back_to_key(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_source_map = {"HDMI1": "HDMI 1"}
-        coordinator._st_client.set_input_source = AsyncMock(
-            side_effect=AuthenticationError("401")
-        )
-        coordinator._ws_manager = MagicMock()
-        coordinator._ws_manager.is_connected = True
-        coordinator._ws_manager.send_key = AsyncMock(return_value=True)
-        coordinator.async_request_refresh = AsyncMock()
-
-        await coordinator.async_select_source("HDMI 1")
-
-        coordinator._ws_manager.send_key.assert_awaited_once_with("KEY_HDMI1")
-
-    @pytest.mark.asyncio
-    async def test_set_volume_auth_error_returns_false(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_client.set_volume = AsyncMock(
-            side_effect=AuthenticationError("401")
-        )
-
-        assert await coordinator.async_set_volume_level(30) is False
 
     @pytest.mark.asyncio
     async def test_concurrent_debounced_commands_are_serialized(self) -> None:
@@ -800,7 +642,6 @@ class TestArtSensorsDoNotInventValues:
     def _sensors(coordinator):
         from samsung_frame_art_v2 import sensor as sensor_mod
 
-        coordinator._st_enabled = True
 
         return (
             sensor_mod.FrameTVArtworkCountSensor(coordinator, coordinator.entry),
@@ -1199,7 +1040,6 @@ class TestArtworkCountNeedsAnObservation:
         from samsung_frame_art_v2.button import FrameTVRandomArtworkButton
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         coordinator._ws_manager = MagicMock(is_connected=True)
 
         button = FrameTVRandomArtworkButton(coordinator, coordinator.entry)
@@ -1227,8 +1067,7 @@ class TestCommandsDoNotQueueBehindADoomedHandshake:
     def _powered_off_coordinator(*, connect_in_progress: bool):
         coordinator = _build_coordinator()
         coordinator._state_machine.force_state(TVPowerState.ON, source="test")
-        coordinator._st_client.power_off = AsyncMock(return_value=True)
-        coordinator._st_client.invalidate_health_cache = MagicMock()
+        coordinator._ip_control = _ip_control_mock()
         coordinator.async_request_refresh = AsyncMock()
         manager = MagicMock()
         manager.is_connected = True

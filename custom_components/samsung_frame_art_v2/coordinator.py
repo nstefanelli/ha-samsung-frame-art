@@ -1,9 +1,16 @@
 """DataUpdateCoordinator for Samsung Frame TV v2.
 
-Refactored to use modular architecture with:
+Local-only since v3.7 (SmartThings support removed). Evidence and control:
+- the TV's REST API (8001, PowerState) for power evidence,
+- Samsung IP Control (1516, JSON-RPC, paired token) for power/art/input/
+  volume commands and input/volume/art reads while the TV is on,
+- the remote-control + art WebSocket (8002) for artwork data and keys,
+- Wake-on-LAN for power-on from deep sleep.
+
+Modules:
 - core/state_machine.py for event-driven state management
 - core/retry.py for exponential backoff with jitter
-- api/smartthings.py for SmartThings API with retries
+- api/ip_control.py for IP Control
 - api/websocket.py for WebSocket connection management
 - api/art_mode.py for Art Mode API with backoff
 """
@@ -15,7 +22,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Any
 
 import wakeonlan
@@ -29,34 +36,39 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .core.state_machine import TVStateMachine, TVPowerState, StateEvent
-from .core.st_entry import (
-    _get_smartthings_data,
-    _is_usable_st_entry,
-    _usable_st_entry_owning,
-)
 from .samsungtvws.async_rest import SamsungTVAsyncRest
 from .core.retry import BackoffConfig
-from .api.smartthings import SmartThingsClient, SmartThingsConfig
+from .api.ip_control import (
+    IPControlClient,
+    IPControlCommandFailed,
+    IPControlError,
+    IPControlMethodUnavailable,
+    IPControlUnauthorized,
+    is_ip_control_input,
+)
 from .api.websocket import WebSocketManager, WebSocketConfig
 from .api.art_mode import ArtModeAPI, ArtModeConfig
 
 from .const import (
     CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
+    CONF_IP_CONTROL_TOKEN,
     LOCAL_POWER_TIMEOUT, LOCAL_UNREACHABLE_OFF_POLLS,
     SOURCE_SEQUENCE_KEY_INTERVAL, SOURCE_SEQUENCE_MAX_STEPS, SOURCE_NOOP,
     LOCAL_POWER_OFF_MAX_HOLD, LOCAL_POWER_OFF_POLL_INTERVAL, WOL_PACKET_REPEATS,
-    POWER_SOURCE_LOCAL,
+    IP_CONTROL_INPUT_RETRY_INTERVAL, IP_CONTROL_INPUT_RETRY_TIMEOUT,
+    IP_CONTROL_POWER_ON_TIMEOUT, ART_MODE_SOURCE,
+    POWER_SOURCE_LOCAL, POWER_SOURCE_IP_CONTROL,
     DOMAIN, CONF_HOST, CONF_MAC, CONF_PORT, CONF_TOKEN_FILE,
-    CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_SMARTTHINGS_DEVICE_ID,
+    CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST,
     DEFAULT_PORT, DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST,
-    ST_SOURCE_MAP, ArtModeStatus, TVState,
+    ArtModeStatus, TVState,
     ART_CONFIRMATION_MAX_AGE,
     ATTR_ARTWORK_LIST, ATTR_CURRENT_ARTWORK, ATTR_ART_MODE_STATUS,
     ATTR_TV_STATE, ATTR_SLIDESHOW_STATUS,
     ATTR_LOCAL_DATA_STALE, ATTR_PENDING_COMMAND, ATTR_PANEL_STATE,
     ATTR_POWER_SOURCE_OF_TRUTH,
     PANEL_STATE_ON, PANEL_STATE_ART, PANEL_STATE_DARK, PANEL_STATE_UNKNOWN,
-    POWER_SOURCE_SMARTTHINGS, POWER_SOURCE_WEBSOCKET, POWER_SOURCE_CACHED,
+    POWER_SOURCE_WEBSOCKET, POWER_SOURCE_CACHED,
     REST_API_PORT, REST_API_TIMEOUT,
     MAX_CONNECTION_FAILURES, OFF_UPDATE_INTERVAL, TRANSITIONAL_UPDATE_INTERVAL,
     COMMAND_DEBOUNCE_SECONDS,
@@ -64,17 +76,12 @@ from .const import (
     TRIGGER_ART_MODE_ON, TRIGGER_ART_MODE_OFF, TRIGGER_ARTWORK_CHANGED,
     TRIGGER_TV_TURNED_ON, TRIGGER_TV_TURNED_OFF,
     BACKOFF_INITIAL_DELAY, BACKOFF_MAX_DELAY, BACKOFF_MULTIPLIER, BACKOFF_JITTER,
-    ST_MAX_RETRIES, ST_MIN_STATUS_INTERVAL,
-    ST_HEALTH_CACHE_TTL, MAC_DISCOVERY_RETRY_INTERVAL, MAC_DISCOVERY_TIMEOUT,
-    ST_EVIDENCE_MAX_AGE, ST_POWER_REPORT_MAX_AGE, ST_DARK_POWER_THRESHOLD_W,
-    FORCED_HEALTH_MIN_INTERVAL, FORCED_HEALTH_MIN_POLLS,
-    ST_UNREADABLE_GRACE_POLLS, NO_EVIDENCE_ISSUE_THRESHOLD,
+    MAC_DISCOVERY_RETRY_INTERVAL, MAC_DISCOVERY_TIMEOUT,
     WS_PAIRING_ISSUE_THRESHOLD, identity_root, token_file_path,
 )
-from .core.errors import CommandError, AuthenticationError
+from .core.errors import CommandError
 
 _LOGGER = logging.getLogger(__name__)
-_ST_POWER_EDGE_MAX_AGE = max(120.0, ST_HEALTH_CACHE_TTL * 2)
 # Bound on how long async_shutdown() waits for the WebSocket teardown. Since
 # v3.3 `disconnect()` serialises on the manager's connect lock, so it can queue
 # behind an in-flight connect (2 x connect_timeout = 30s) — wait a little
@@ -82,41 +89,18 @@ _ST_POWER_EDGE_MAX_AGE = max(120.0, ST_HEALTH_CACHE_TTL * 2)
 _SHUTDOWN_DISCONNECT_TIMEOUT = 35.0
 
 
-@dataclass(frozen=True)
-class _SmartThingsPowerEvidence:
-    """A D1 classification of one SmartThings /status document.
-
-    `state` is the panel state the evidence supports (`TVState.STANDBY` means
-    "off-or-art, panel unknown"), `event` is the state-machine event that
-    expresses it, and `observed_at` is the capability timestamp that decided
-    the classification — used for edge ordering, never for the classification
-    itself.
-    """
-
-    state: TVState
-    observed_at: float | None
-    event: StateEvent
-
-
 @dataclass
 class _PollEvidence:
-    """What one SmartThings poll established.
+    """What one power poll (the TV's REST PowerState) established.
 
-    `state` is populated only for evidence that survived every freshness and
-    health gate, i.e. evidence that was actually dispatched to the state
-    machine. `established` is the narrower claim that the dispatch actually
-    *decided* the reported state — an event the table ignored, or an
-    ambiguous document merely held against an existing state, is dispatched
-    but establishes nothing (C1). `cloud_contact` records that SmartThings
-    answered at all — the difference between "we could not read the TV" and
-    "we could not reach the cloud", which is what separates a describable
-    state from `UpdateFailed` (D3).
+    `state` is populated only for evidence that was actually dispatched to
+    the state machine: `TVState.ON` means "REST answered `on`" (lit — with
+    artwork or an input), `TVState.OFF` confirmed dark. `established` is the
+    narrower claim that the dispatch *decided* the reported state (C1).
     """
 
     state: TVState | None = None
     established: bool = False
-    offline: bool = False
-    cloud_contact: bool = False
 
 
 class SamsungFrameCoordinator(DataUpdateCoordinator):
@@ -124,7 +108,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
     Uses modular architecture with dedicated components for:
     - State management (TVStateMachine)
-    - SmartThings API (SmartThingsClient)
+    - IP Control (IPControlClient), when paired
     - WebSocket connections (WebSocketManager)
     - Art Mode API (ArtModeAPI)
     """
@@ -133,8 +117,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         self,
         hass: HomeAssistant,
         entry: ConfigEntry,
-        st_data: Any,
-        st_entry_id: str | None = None,
     ) -> None:
         """Initialize the coordinator."""
         self.hass = hass
@@ -152,21 +134,35 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             hass, self._identity_root
         )
 
-        # SmartThings configuration
-        self._st_device_id = entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
-        self._st_entry_id = st_entry_id
-        # C15: set once we have asked HA to reload us onto a re-added
-        # SmartThings account, so a later poll cannot queue a second reload.
-        self._st_rebind_reload_scheduled = False
-        self._st_enabled = bool(st_data and self._st_device_id and st_entry_id)
-
-        # Local-only mode (v3.5): no SmartThings, so the TV's own REST
-        # PowerState is the power evidence. This is a deliberate, opt-out
-        # exception to the "no background 8001 read" rule — see CLAUDE.md.
+        # The TV's own REST PowerState is the power evidence (v3.5 local-only
+        # mode, the only mode since v3.7). A deliberate, opt-out exception to
+        # the "no background 8001 read" rule — see CLAUDE.md.
         self._local_power_polling = bool(
             entry.options.get(CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING)
         )
         self._local_unreachable_polls = 0
+        # The most recent REST PowerState answer ("on"/"standby"/...), None
+        # when the last read got no answer or none was made. IP Control
+        # power-on is only tried while the TV's network is known to be awake.
+        self._last_local_power_state: str | None = None
+
+        # IP Control (v3.7). None when the entry was never paired.
+        token = entry.data.get(CONF_IP_CONTROL_TOKEN)
+        self._ip_control: IPControlClient | None = (
+            IPControlClient(
+                async_get_clientsession(hass, verify_ssl=False),
+                self._host,
+                token,
+            )
+            if token
+            else None
+        )
+        # Set once the TV rejected the stored token: IP Control is then left
+        # alone (every command falls back) until the user re-pairs, which
+        # reloads the entry.
+        self._ip_control_auth_failed = False
+        # inputSource as last READ over IP Control (raw, e.g. "HDMI2").
+        self._ip_input_source: str | None = None
 
         # Initialize state machine. The callback only notifies listeners
         # (C#17); it must never publish a data dict, because the dict for the
@@ -174,26 +170,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         self._state_machine = TVStateMachine(
             on_state_change=self._on_state_change
         )
-
-        # Initialize SmartThings client
-        self._st_client: SmartThingsClient | None = None
-        if self._st_enabled:
-            self._st_client = SmartThingsClient(
-                hass,
-                SmartThingsConfig(
-                    device_id=self._st_device_id,
-                    entry_id=st_entry_id,
-                    retry_config=BackoffConfig(
-                        initial_delay=BACKOFF_INITIAL_DELAY,
-                        max_delay=BACKOFF_MAX_DELAY,
-                        multiplier=BACKOFF_MULTIPLIER,
-                        jitter_factor=BACKOFF_JITTER,
-                        max_retries=ST_MAX_RETRIES,
-                    ),
-                    min_status_interval=ST_MIN_STATUS_INTERVAL,
-                    health_cache_ttl=ST_HEALTH_CACHE_TTL,
-                ),
-            )
 
         # Initialize WebSocket manager
         self._ws_manager = WebSocketManager(
@@ -238,10 +214,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Source tracking
         self._default_source_list = entry.options.get(CONF_SOURCE_LIST, DEFAULT_SOURCE_LIST.copy())
-        self._st_source_list: list[str] = []
-        self._st_source_map: dict[str, str] = {}
         self._current_source: str | None = None
-        self._st_input_source: str | None = None
 
         # Additional state
         self._art_brightness: int | None = None
@@ -259,25 +232,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # Connection health
         self._last_successful_update: float = 0
         self._connection_failures: int = 0
-
-        # SmartThings degradation tracking (log/repair once per streak)
-        self._st_auth_failed = False
-        self._st_using_runtime_fallback = False
-        self._last_st_power_timestamp: float | None = None
-        # Positive-evidence tracking for the auth Repairs issue (S#6): the
-        # issue clears only when a SmartThings call actually succeeded, not
-        # merely because nothing raised.
-        self._last_st_success_seen: float | None = None
-
-        # Forced-health rate limiting (C#5)
-        self._last_forced_health_time: float = 0.0
-        self._last_forced_health: bool | None = None
-        self._polls_since_forced_health: int = 0
-
-        # Evidence-loss accounting (S#4 grace + C#5 repairs issue)
-        self._unreadable_polls: int = 0
-        self._no_evidence_polls: int = 0
-        self._no_evidence_issue_active = False
 
         # WebSocket pairing-loss Repairs issue (P#16)
         self._ws_pairing_issue_active = False
@@ -369,15 +323,12 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     def art_panel_confirmed(self) -> bool:
         """Is this panel confirmed lit and showing art *right now*?
 
-        `art_mode_status == ON` is the state machine's memory: on a model
-        that cannot separate art from dark (the LS03B reports no
-        `powerConsumption` and its `tvChannelName` has been blank since
-        2025-12-29) it survives the panel going dark, because every
-        subsequent `switch=off` is ambiguous and can only be held. This
-        property is the narrower question a wake-capable command has to ask,
-        and only a positive sighting can answer it: entering art over the
-        WebSocket, an art-API read, or a fresh `tvChannelName=art` document.
-        Any later observation that does not see a lit art panel revokes it.
+        `art_mode_status == ON` is the state machine's memory, and a memory
+        can outlive the panel going dark. This property is the narrower
+        question a wake-capable command has to ask, and only a positive
+        sighting can answer it: entering art over the WebSocket, an art-API
+        read, or an IP Control `artModeOn` read next to a REST `on`. Any
+        later observation that does not see a lit art panel revokes it.
         """
         if self.tv_state != TVState.ART_MODE:
             return False
@@ -451,23 +402,39 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
     @property
     def source_list(self) -> list[str]:
-        if self._st_source_list:
-            sources = ["Art Mode"]
-            for source in self._st_source_list:
-                if source not in sources:
-                    sources.append(source)
-            return sources
         return list(self._default_source_list.keys())
 
     @property
     def current_source(self) -> str | None:
+        """The input the TV is on, as a name from the options source list.
+
+        Art mode is "Art Mode". With IP Control paired, the input READ from
+        the TV (getTVStates, each poll while it is on) is mapped back to the
+        option whose value names it; an input no option maps reports raw
+        ("HDMI2"). Without IP Control the TV cannot report its input, so this
+        is the source Home Assistant last selected (v3.6).
+        """
         if self.art_mode_status == ArtModeStatus.ON:
-            return "Art Mode"
-        if self._st_enabled and self._st_input_source:
-            if self._st_source_map and self._st_input_source in self._st_source_map:
-                return self._st_source_map[self._st_input_source]
-            return ST_SOURCE_MAP.get(self._st_input_source, self._st_input_source)
+            return ART_MODE_SOURCE
+        if self._ip_input_source and self.tv_state == TVState.ON:
+            return self._source_name_for_input(self._ip_input_source)
         return self._current_source
+
+    def _source_name_for_input(self, raw: str) -> str:
+        """Reverse-map an IP Control inputSource onto the source list."""
+        wanted = raw.strip().upper()
+        if self._current_source and (
+            (self._default_source_list.get(self._current_source) or "")
+            .strip()
+            .upper()
+            == wanted
+        ):
+            # Two options may name the same input; keep the one picked.
+            return self._current_source
+        for name, value in self._default_source_list.items():
+            if str(value).strip().upper() == wanted:
+                return name
+        return raw
 
     @property
     def art_brightness(self) -> int | None:
@@ -482,18 +449,19 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return self._ambient_brightness
 
     @property
-    def smartthings_enabled(self) -> bool:
-        return self._st_enabled
+    def ip_control_paired(self) -> bool:
+        """True when the entry holds an IP Control token (v3.7)."""
+        return self._ip_control is not None
 
     @property
-    def local_only(self) -> bool:
-        """True when running without SmartThings (v3.5)."""
-        return not self._st_enabled
+    def ip_control_ready(self) -> bool:
+        """Paired, and the TV has not rejected the token since setup."""
+        return self._ip_control is not None and not self._ip_control_auth_failed
 
     @property
     def local_power_polling(self) -> bool:
-        """True when local-only mode reads the TV's REST PowerState."""
-        return self.local_only and self._local_power_polling
+        """True when each update reads the TV's REST PowerState."""
+        return self._local_power_polling
 
     @property
     def connection_failures(self) -> int:
@@ -676,7 +644,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             # cached values would be presented as fresh indefinitely.
             self._clear_art_caches()
         # A live socket proves transport reachability, not panel power. Power
-        # state changes only from SmartThings or art-status observations.
+        # state changes only from REST/IP Control or art-status observations.
         _LOGGER.debug("WebSocket connection changed: connected=%s", connected)
 
     def _clear_art_caches(self) -> None:
@@ -686,171 +654,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         self._current_artwork = None
         self._slideshow_status = None
         self._art_brightness = None
-
-    @staticmethod
-    def _parse_st_timestamp(value: Any) -> float | None:
-        """Convert a SmartThings ISO capability timestamp to epoch seconds."""
-        if not isinstance(value, str) or not value:
-            return None
-        try:
-            observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if observed.tzinfo is None:
-            observed = observed.replace(tzinfo=timezone.utc)
-        return observed.timestamp()
-
-    @staticmethod
-    def _is_recent_observation(
-        observed_at: float | None, max_age: float
-    ) -> bool:
-        """Is a capability timestamp recent enough to be a discriminator?
-
-        Used for the D1 corroborators (`tvChannelName`, `powerConsumption`),
-        which report the time of the last CHANGE — a value whose timestamp is
-        months old says nothing about the panel right now.
-        """
-        if observed_at is None:
-            return False
-        age = time.time() - observed_at
-        return -300.0 <= age <= max_age
-
-    def _is_fresh_st_power_edge(
-        self, evidence: _SmartThingsPowerEvidence
-    ) -> bool:
-        """Require an ordered or recent capability observation for an edge."""
-        if evidence.observed_at is None:
-            return False
-        if self._last_st_power_timestamp is not None:
-            return evidence.observed_at > self._last_st_power_timestamp
-        age = time.time() - evidence.observed_at
-        return -300.0 <= age <= _ST_POWER_EDGE_MAX_AGE
-
-    def _is_ordered_after_command(
-        self, evidence: _SmartThingsPowerEvidence
-    ) -> bool:
-        """May this evidence resolve the transition now in flight? (C2)
-
-        The confirm/escape rows — `(POWERING_ON, ST_SWITCH_OFF) -> OFF` and
-        `(POWERING_OFF, ST_SWITCH_ON) -> ON` — are non-edge dispatches:
-        during POWERING_ON the reported state is still the previous stable
-        OFF, so an OFF-classified document is "OFF vs OFF" and used to sail
-        through every freshness check. The post-command refresh lands ~1-2s
-        after the cloud command, inside SmartThings' shadow-propagation lag,
-        and can be served the identical pre-command document — which then
-        resolves the transition straight back to where it started.
-
-        A transition entered by any route other than a dispatched event has
-        no command instant to order against; leave those alone.
-        """
-        started_at = self._state_machine.transition_started_at
-        if started_at is None:
-            return True
-        if evidence.observed_at is None:
-            return False
-        return evidence.observed_at > started_at
-
-    def _accepts_power_edge(
-        self, evidence: _SmartThingsPowerEvidence, *, power_edge: bool
-    ) -> bool:
-        """Decide whether a power-class change may be applied (C#4).
-
-        While a transition is in flight the ordering rule below applies to
-        ALL evidence, edge or not (C2).
-
-        From UNKNOWN there is nothing to order against: the first observation
-        is a BASELINE, not an edge, so its age is irrelevant (a TV that has
-        been on for ten minutes carries a ten-minute-old switch timestamp and
-        was previously unrecognisable forever after an HA restart). A powered
-        claim still needs *a* timestamp — untimestamped data, i.e.
-        runtime_data, may never create a powered state (S#1).
-        """
-        if self._state_machine.is_transitioning:
-            return self._is_ordered_after_command(evidence)
-        if not power_edge:
-            return True
-        if self.tv_state == TVState.UNKNOWN:
-            if evidence.state in (TVState.ON, TVState.ART_MODE):
-                return evidence.observed_at is not None
-            return True
-        return self._is_fresh_st_power_edge(evidence)
-
-    def _should_force_health(
-        self, *, candidate_powered: bool, power_edge: bool
-    ) -> bool:
-        """Whether to spend an uncached, backoff-bypassing health read.
-
-        Wake safety is unchanged: any powered candidate or power-class edge
-        always forces a fresh ONLINE check. What is rate limited (C#5) is the
-        *recovery* re-read taken while stuck in UNKNOWN/STANDBY with unpowered
-        evidence — that one used to fire on every poll and generated exactly
-        the API load that kept recovery from happening.
-        """
-        if candidate_powered or power_edge:
-            return True
-        if self.tv_state not in (TVState.UNKNOWN, TVState.STANDBY):
-            return False
-        self._polls_since_forced_health += 1
-        if (
-            time.monotonic() - self._last_forced_health_time
-            < FORCED_HEALTH_MIN_INTERVAL
-        ):
-            return False
-        return self._polls_since_forced_health >= FORCED_HEALTH_MIN_POLLS
-
-    async def _async_forced_health(self) -> bool | None:
-        """Uncached, backoff-bypassing health read — at most one per 15s.
-
-        The result of a real forced read is reused inside that window (C#5).
-        Wake safety is unaffected: the value still came from a read that
-        bypassed both the health cache and the failure backoff, it is just
-        allowed to be a few seconds old instead of being re-fetched on every
-        poll of a TV that keeps failing to resolve.
-        """
-        now = time.monotonic()
-        if (
-            self._last_forced_health_time
-            and now - self._last_forced_health_time < FORCED_HEALTH_MIN_INTERVAL
-        ):
-            return self._last_forced_health
-        result = await self._st_client.async_is_online(force=True)
-        self._last_forced_health_time = time.monotonic()
-        self._last_forced_health = result
-        self._polls_since_forced_health = 0
-        return result
-
-    def _note_st_success(self) -> bool:
-        """Did a SmartThings call actually succeed during this poll? (S#6)
-
-        `last_success_time` only advances on a parseable 2xx, so this is
-        positive evidence — unlike "no exception was raised", which is also
-        true when every call short-circuited on backoff and runtime_data
-        supplied the answer.
-        """
-        if not self._st_client:
-            return False
-        latest = getattr(self._st_client, "last_success_time", None)
-        if not isinstance(latest, (int, float)):
-            return False
-        if (
-            self._last_st_success_seen is not None
-            and latest <= self._last_st_success_seen
-        ):
-            return False
-        self._last_st_success_seen = latest
-        return True
-
-    def _remember_st_power_evidence(
-        self, evidence: _SmartThingsPowerEvidence
-    ) -> None:
-        """Retain the newest accepted capability observation for ordering."""
-        if evidence.observed_at is None:
-            return
-        if (
-            self._last_st_power_timestamp is None
-            or evidence.observed_at > self._last_st_power_timestamp
-        ):
-            self._last_st_power_timestamp = evidence.observed_at
 
     # =========================================================================
     # Trigger Events
@@ -941,51 +744,48 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from the TV.
 
-        v3.3 shape (D1/D3):
         1. resolve timed-out transitions,
-        2. classify SmartThings evidence (the cloud is a complete source),
-        3. publish a describable state — `UpdateFailed` is reserved for total
-           evidence loss, never for "we are deliberately not probing".
+        2. read the TV's REST PowerState (power evidence),
+        3. while REST says `on`: read art mode / input / volume over IP
+           Control when paired,
+        4. publish a describable state — refusal to probe, a pending command
+           or stale art data are successful updates, not `UpdateFailed`.
         """
         # Check for timed-out transitions
         self._state_machine.check_transition_timeout()
 
-        self._check_st_entry_binding()
-
         if self.local_power_polling:
             poll = await self._async_poll_local_power()
         else:
-            poll = await self._async_poll_smartthings()
+            poll = _PollEvidence()
 
-        st_power_on = poll.state == TVState.ON
-        fresh_art = poll.state == TVState.ART_MODE
+        # IP Control is only ever polled right after the TV's REST API said
+        # "on" in this same update — never while it is silent or in standby
+        # (CLAUDE.md transport invariants).
+        if poll.state == TVState.ON and self.ip_control_ready:
+            await self._async_poll_ip_control()
 
-        if poll.state is not None:
-            if poll.established and self._st_client:
-                self._power_truth_source = POWER_SOURCE_SMARTTHINGS
-            self._note_evidence_recovered()
+        powered_evidence = poll.state == TVState.ON
 
         raw_state = self._state_machine.state
 
-        # A refresh can overlap the command's SmartThings/KEY_POWER fallback.
-        # Never issue local reads during POWERING_OFF — but a pending command
-        # is a describable condition, not a broken entity (C#7).
+        # A refresh can overlap the command's power-off. Never issue local
+        # reads during POWERING_OFF — but a pending command is a describable
+        # condition, not a broken entity (C#7).
         if raw_state == TVPowerState.POWERING_OFF:
             self._apply_update_interval()
             self._last_successful_update = time.time()
             self._check_and_fire_triggers()
             return self._build_data(local_data_stale=True)
 
-        # Confirmed dark (fresh <2W draw, or a resolved power-off). Close both
-        # scarce TV sessions and perform zero local I/O; queued callbacks are
-        # ignored by _on_art_event.
+        # Confirmed dark (REST standby / silent, or a resolved power-off).
+        # Close both scarce TV sessions and perform zero local I/O; queued
+        # callbacks are ignored by _on_art_event.
         #
         # `tv_state` is `reported_state`, which during a transition is the
         # PREVIOUS stable state — so without the transitional guard a
-        # power-on issued from OFF took this branch on every ambiguous poll
-        # (the common case on a TV with no powerConsumptionReport), skipping
-        # both the REST confirmation and the authorized connect, and leaving
-        # the command to resolve only via ST_SWITCH_ON or the 45s timeout.
+        # power-on issued from OFF took this branch on every poll, skipping
+        # both the REST confirmation and the authorized connect.
         if (
             self.tv_state == TVState.OFF
             and poll.state is not None
@@ -993,36 +793,31 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         ):
             await self._ws_manager.disconnect(notify=False)
             self._clear_art_caches()
+            self._ip_input_source = None
             self._apply_update_interval()
             self._last_successful_update = time.time()
             self._check_and_fire_triggers()
             return self._build_data()
 
-        # All *new* local I/O requires fresh cloud evidence that the panel is
-        # lit, or an explicit pending power-on. An already-open session on an
+        # All *new* local I/O requires fresh evidence that the panel is lit,
+        # or an explicit pending power-on. An already-open session on an
         # already-confirmed powered TV may keep being used: reading over an
-        # existing socket wakes nothing, and tearing it down on every health
-        # blip is what made a confirmed-ON TV unavailable for 90 minutes
-        # (C#6). Confirmed OFFLINE still overrides everything except a
-        # power-on the user just asked for.
+        # existing socket wakes nothing (C#6).
         powered_and_connected = (
             self.tv_state in (TVState.ON, TVState.ART_MODE)
             and self._ws_manager.is_connected
         )
-        local_io_authorized = raw_state == TVPowerState.POWERING_ON or (
-            not poll.offline
-            and (
-                st_power_on
-                or fresh_art
-                or powered_and_connected
-                or (
-                    raw_state
-                    in (
-                        TVPowerState.ENTERING_ART_MODE,
-                        TVPowerState.EXITING_ART_MODE,
-                    )
-                    and self._ws_manager.is_connected
+        local_io_authorized = (
+            raw_state == TVPowerState.POWERING_ON
+            or powered_evidence
+            or powered_and_connected
+            or (
+                raw_state
+                in (
+                    TVPowerState.ENTERING_ART_MODE,
+                    TVPowerState.EXITING_ART_MODE,
                 )
+                and self._ws_manager.is_connected
             )
         )
 
@@ -1046,12 +841,11 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 return self._build_data()
 
         # Never use reachability probes as power detection. A new connection
-        # is authorized only by fresh cloud evidence of a lit panel or an
-        # explicit power-on command already in progress.
+        # is authorized only by fresh evidence of a lit panel or an explicit
+        # power-on command already in progress.
         if not self._ws_manager.is_connected:
             connection_authorized = (
-                st_power_on
-                or fresh_art
+                powered_evidence
                 # The TV answering "PowerState: on" over its own REST API is
                 # the strongest evidence there is that it is awake.
                 or locally_confirmed_on
@@ -1065,7 +859,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 # right: if it just answered, the entity is not blind (D3).
                 if poll.state is not None or locally_confirmed_on:
                     _LOGGER.debug(
-                        "WebSocket to %s failed; publishing cloud truth",
+                        "WebSocket to %s failed; publishing REST power truth",
                         self._host,
                     )
                     self._apply_update_interval()
@@ -1076,7 +870,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 self._connection_failures += 1
                 raise UpdateFailed(
                     f"Authorized WebSocket connection to {self._host} failed "
-                    "without fresh SmartThings power data"
+                    "without fresh power evidence"
                 )
 
         self._apply_update_interval()
@@ -1157,8 +951,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             poll.state == TVState.ON
             or self._state_machine.state == TVPowerState.EXITING_ART_MODE
         ):
-            # art_mode=off alone is ambiguous. Combine it with fresh
-            # SmartThings-on truth, or explicit exit-art intent.
+            # art_mode=off alone is ambiguous. Combine it with a fresh REST
+            # PowerState `on`, or explicit exit-art intent.
             self._revoke_art_confirmation()
             if self._state_machine.process_event(StateEvent.POLL_ON):
                 self._power_truth_source = POWER_SOURCE_WEBSOCKET
@@ -1169,70 +963,25 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     ) -> dict[str, Any]:
         """Close local sessions and publish whatever truth we do have.
 
-        Refusing to probe is a policy, not a failure (D3). `UpdateFailed` is
-        raised only when nothing worked at all: no cloud, no runtime_data and
-        no live session.
+        Refusing to probe is a policy, not a failure (D3). A poll that read
+        nothing usable — one unanswered REST read (below
+        LOCAL_UNREACHABLE_OFF_POLLS), or the `local_power_polling` option
+        turned off — serves the last state: going unavailable there made HA
+        drop the user's turn_on (v3.5.2).
         """
         # Reap clients even when _mark_dead() already flipped the public
         # flag; otherwise half-dead sessions can survive indefinitely.
         await self._ws_manager.disconnect(notify=False)
         if self.tv_state == TVState.OFF:
-            # Only a CONFIRMED dark panel invalidates art data. An ambiguous
-            # off may well be a lit art panel — clearing there was what
-            # destroyed the only source that could contradict the misread.
+            # Only a CONFIRMED dark panel invalidates art data.
             self._clear_art_caches()
         self._apply_update_interval()
 
-        if poll.state is not None:
-            self._note_evidence_recovered()
-            self._last_successful_update = time.time()
-            self._check_and_fire_triggers()
-            return self._build_data(local_data_stale=True)
-
-        if self.local_only and not self._local_power_polling:
-            # The user turned the only evidence source off. Not probing is
-            # then the configured behaviour, not an outage: serve the last
-            # state (commands still resolve it) and raise no Repairs issue.
+        if poll.state is None:
             self._power_truth_source = POWER_SOURCE_CACHED
-            self._last_successful_update = time.time()
-            return self._build_data(local_data_stale=True)
-
-        # No usable power evidence this poll. Counted before the grace period
-        # so the streak is measured from the first blind poll, not from the
-        # end of the grace (otherwise the Repairs issue appears at 13).
-        self._note_no_evidence_poll()
-
-        if not poll.offline and self._state_machine.state in (
-            TVPowerState.OFF,
-            TVPowerState.STANDBY,
-        ):
-            # A stable off-ish state plus a merely unreadable cloud is not an
-            # outage: keep serving the last confirmed state briefly (S#4).
-            self._unreadable_polls += 1
-            if self._unreadable_polls <= ST_UNREADABLE_GRACE_POLLS:
-                self._power_truth_source = POWER_SOURCE_CACHED
-                self._last_successful_update = time.time()
-                return self._build_data(local_data_stale=True)
-
-        if (
-            poll.cloud_contact
-            # Local-only: a single unanswered REST read is not yet "off"
-            # (LOCAL_UNREACHABLE_OFF_POLLS), but it is not an outage either.
-            # Going unavailable here made HA drop the user's turn_on.
-            or self.local_power_polling
-            or self._get_status_from_runtime_data()
-        ):
-            # SmartThings answered, just not with anything that resolves the
-            # panel. That is a describable condition, not an unavailable
-            # entity (D3).
-            self._power_truth_source = POWER_SOURCE_CACHED
-            self._last_successful_update = time.time()
-            return self._build_data(local_data_stale=True)
-
-        raise UpdateFailed(
-            f"No power evidence for TV {self._host} from any source; "
-            "refusing all wake-capable local I/O"
-        )
+        self._last_successful_update = time.time()
+        self._check_and_fire_triggers()
+        return self._build_data(local_data_stale=True)
 
     def _apply_update_interval(self) -> None:
         """Pick the poll interval for the state we are now in (C#3).
@@ -1276,7 +1025,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return power_state.strip().lower() or None
 
     async def _async_poll_local_power(self) -> _PollEvidence:
-        """Local-only power evidence from the TV's REST PowerState (v3.5).
+        """Power evidence from the TV's REST PowerState (v3.5).
 
         - `on`: the panel is lit — with artwork or an input. Dispatched as
           CONFIRMED_ON, which the table ignores from ART_MODE, so a lit art
@@ -1293,6 +1042,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         poll = _PollEvidence()
         raw_state = self._state_machine.state
         power_state = await self._async_read_local_power_state()
+        self._last_local_power_state = power_state
 
         if power_state is None:
             if self._ws_manager.is_connected:
@@ -1317,9 +1067,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 # Art transitions run between two lit states, so `on` cannot
                 # judge them; the art channel's own events resolve those.
                 self._state_machine.process_event(StateEvent.CONFIRMED_ON)
-            # "Powered", like SmartThings' switch=on: the art step pairs it
-            # with the art channel's status, which is what moves a panel
-            # between ART_MODE and ON (art=off alone is ambiguous).
+            # "Powered": the IP Control art read (when paired) or the art
+            # channel's status moves a panel between ART_MODE and ON
+            # (the art WebSocket's art=off alone is ambiguous).
             poll.state = TVState.ON
             poll.established = self._state_machine.state != before or (
                 self.tv_state in (TVState.ON, TVState.ART_MODE)
@@ -1344,158 +1094,6 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             self._power_truth_source = POWER_SOURCE_LOCAL
             self._revoke_art_confirmation()
         return poll
-
-    async def _async_poll_smartthings(self) -> _PollEvidence:
-        """Read SmartThings and apply whatever it establishes."""
-        if not self._st_client:
-            return _PollEvidence()
-        try:
-            poll = await self._async_smartthings_evidence()
-        except AuthenticationError as err:
-            # A dead OAuth grant must be user-visible, not a debug line:
-            # warn once per streak and raise a Repairs issue, then degrade
-            # to local-only operation like any other SmartThings failure.
-            self._note_st_auth_failure(err)
-            return _PollEvidence()
-        except Exception as err:
-            _LOGGER.debug("SmartThings update failed: %s", err)
-            return _PollEvidence()
-
-        if self._note_st_success():
-            self._clear_st_auth_failure()
-        return poll
-
-    async def _async_smartthings_evidence(self) -> _PollEvidence:
-        """Classify this poll's SmartThings data (D1) and dispatch it."""
-        poll = _PollEvidence()
-
-        # Health first: SmartThings keeps serving the last-known status
-        # (e.g. switch=on) while the device is cloud-OFFLINE, so status data
-        # is stale and must be ignored. `None` means UNKNOWN, not offline —
-        # the status read still happens (C#6).
-        health = await self._st_client.async_is_online()
-        if health is True:
-            # Only a cloud that can see the device counts as a working
-            # evidence source; OFFLINE means the cloud has nothing either.
-            poll.cloud_contact = True
-        if health is False:
-            poll.offline = True
-            _LOGGER.debug(
-                "SmartThings reports %s OFFLINE; ignoring stale cloud state",
-                self._host,
-            )
-            return poll
-
-        # While a power command is in flight the coordinator polls every 5s,
-        # which is shorter than ST_MIN_STATUS_INTERVAL — without the bypass
-        # the status read parks inside the rate limiter and the effective
-        # cadence stays at 10s, half of it asleep. Bypass the limiter (not
-        # the backoff) for transitional polls only.
-        evidence = await self._async_update_smartthings_data(
-            force=self._state_machine.state.is_transitional
-        )
-        if evidence is None:
-            return poll
-        poll.cloud_contact = True
-
-        # A capability timestamp younger than the health TTL is itself proof
-        # that the cloud has recent contact with the TV (C#6).
-        effective_health = health
-        if effective_health is None and self._is_recent_observation(
-            evidence.observed_at, ST_HEALTH_CACHE_TTL
-        ):
-            effective_health = True
-
-        candidate_powered = evidence.state in (TVState.ON, TVState.ART_MODE)
-        current_powered = self.tv_state in (TVState.ON, TVState.ART_MODE)
-        power_edge = current_powered != candidate_powered
-
-        if not self._accepts_power_edge(evidence, power_edge=power_edge):
-            _LOGGER.debug(
-                "Rejecting stale/untimestamped SmartThings power edge for %s",
-                self._host,
-            )
-            return poll
-
-        if self._should_force_health(
-            candidate_powered=candidate_powered, power_edge=power_edge
-        ):
-            forced = await self._async_forced_health()
-            if forced is False:
-                poll.offline = True
-                # The cloud can no longer see the TV: whatever it just served
-                # is last-known, not evidence.
-                poll.cloud_contact = False
-                _LOGGER.debug(
-                    "Rejecting SmartThings evidence for %s: device is OFFLINE",
-                    self._host,
-                )
-                return poll
-            if forced is not None:
-                effective_health = forced
-            # forced is None: fall back to the cached/derived health rather
-            # than nulling perfectly good evidence (C#6).
-
-        if effective_health is not True:
-            _LOGGER.debug(
-                "Discarding SmartThings evidence for %s: health unproven",
-                self._host,
-            )
-            return poll
-
-        poll.state = evidence.state
-        self._remember_st_power_evidence(evidence)
-        before = self._state_machine.state
-        self._state_machine.process_event(evidence.event)
-        # Provenance names what ESTABLISHED the reported state (C1). Two
-        # dispatches decide nothing and must not claim to: an event the
-        # table has no row for (e.g. `switch=on` arriving while the machine
-        # sits in ART_MODE — powered->powered, so not even an edge), and an
-        # ambiguous `switch=off` held against a remembered ART_MODE, which
-        # is equally consistent with a lit art panel and a dark one.
-        poll.established = self._state_machine.state != before or (
-            evidence.state is not TVState.STANDBY
-            and self.tv_state == evidence.state
-        )
-        if evidence.state is TVState.ART_MODE:
-            self._note_art_confirmed()
-        else:
-            self._revoke_art_confirmation()
-        return poll
-
-    def _note_evidence_recovered(self) -> None:
-        """Reset the evidence-loss counters after a usable observation."""
-        self._unreadable_polls = 0
-        self._no_evidence_polls = 0
-        if self._no_evidence_issue_active:
-            self._no_evidence_issue_active = False
-            ir.async_delete_issue(
-                self.hass, DOMAIN, f"no_power_evidence_{self.entry.entry_id}"
-            )
-
-    def _note_no_evidence_poll(self) -> None:
-        """Count a poll that established nothing; surface a long streak (C#5)."""
-        self._no_evidence_polls += 1
-        if (
-            self._no_evidence_polls < NO_EVIDENCE_ISSUE_THRESHOLD
-            or self._no_evidence_issue_active
-        ):
-            return
-        self._no_evidence_issue_active = True
-        _LOGGER.warning(
-            "No power evidence for %s in %d consecutive updates; the TV is "
-            "neither readable via SmartThings nor over an existing session",
-            self._host,
-            self._no_evidence_polls,
-        )
-        ir.async_create_issue(
-            self.hass,
-            DOMAIN,
-            f"no_power_evidence_{self.entry.entry_id}",
-            is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key="samsung_frame_no_power_evidence",
-        )
 
     async def _async_confirm_powering_on(self) -> bool:
         """Confirm explicit power-on from the TV's REST PowerState.
@@ -1528,17 +1126,167 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # The TV's own "on" is stronger than a poll inference, so it gets
         # CONFIRMED_ON (C#14). An "off"/"standby" read, however, resolves
         # NOTHING here: this probe only runs while a power-on is pending, and
-        # a SmartThings cloud power-on takes ~25-60s to land — the panel is
+        # a wake takes seconds to tens of seconds to land — the panel is
         # EXPECTED to read dark for most of that window. Emitting
         # CONFIRMED_OFF from such a read cancelled the POWERING_ON intent
         # within 150ms (observed live 2026-08-26) and made HA report "off"
         # through the whole in-flight wake. Failure resolution belongs to
         # the state machine's 45s transition timeout.
         if power_state == "on":
-            self._power_truth_source = POWER_SOURCE_WEBSOCKET
+            self._power_truth_source = POWER_SOURCE_LOCAL
             self._state_machine.process_event(StateEvent.CONFIRMED_ON)
             return True
         return False
+
+    # =========================================================================
+    # IP Control (v3.7)
+    # =========================================================================
+
+    def _note_ip_control_unauthorized(self) -> None:
+        """The TV rejected the token: stop using it and tell the user.
+
+        A TV keeps one IP Control token, so pairing anything else with it
+        (another Home Assistant, a phone app) silently revokes ours. Nothing
+        can recover without someone accepting the prompt on the TV, so this
+        is an instructions-only Repairs issue pointing at the options flow's
+        "Pair IP Control"; re-pairing reloads the entry, which clears it.
+        """
+        if self._ip_control_auth_failed:
+            return
+        self._ip_control_auth_failed = True
+        _LOGGER.warning(
+            "The TV at %s rejected the IP Control token; falling back to "
+            "WebSocket keys and Wake-on-LAN until it is re-paired",
+            self._host,
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            f"ip_control_unauthorized_{self.entry.entry_id}",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="ip_control_unauthorized",
+            translation_placeholders={"host": str(self._host)},
+        )
+
+    async def _async_poll_ip_control(self) -> None:
+        """Read art mode, input, volume and mute over IP Control.
+
+        Only called right after REST answered `on` in the same update (the
+        TV's network is up; this cannot wake it). The art read is a power
+        companion to REST: REST `on` + `artModeOn` is a lit art panel, REST
+        `on` + `artModeOff` a panel on an input. Never raises: a failed read
+        changes nothing.
+        """
+        client = self._ip_control
+        if client is None:
+            return
+        raw_state = self._state_machine.state
+        try:
+            art_on = await client.get_art_mode()
+        except IPControlUnauthorized:
+            self._note_ip_control_unauthorized()
+            return
+        except IPControlError as err:
+            _LOGGER.debug("IP Control art read on %s failed: %s", self._host, err)
+            art_on = None
+
+        if art_on is not None and raw_state not in (
+            TVPowerState.POWERING_OFF,
+            TVPowerState.POWERING_ON,
+        ):
+            if art_on:
+                self._note_art_confirmed()
+                if self._state_machine.process_event(StateEvent.POLL_ART_MODE):
+                    self._power_truth_source = POWER_SOURCE_IP_CONTROL
+                    if self._art_api:
+                        self._art_api.reset_backoff()
+            else:
+                self._revoke_art_confirmation()
+                if self._state_machine.process_event(StateEvent.POLL_ON):
+                    self._power_truth_source = POWER_SOURCE_IP_CONTROL
+
+        try:
+            states = await client.get_tv_states()
+        except IPControlUnauthorized:
+            self._note_ip_control_unauthorized()
+            return
+        except IPControlError as err:
+            _LOGGER.debug("IP Control state read on %s failed: %s", self._host, err)
+            return
+        source = states.get("inputSource")
+        if isinstance(source, str) and source:
+            self._ip_input_source = source
+        try:
+            if states.get("volume") is not None:
+                self._volume_level = int(states["volume"])
+        except (TypeError, ValueError):
+            pass
+        mute = states.get("mute")
+        if mute in ("muteOn", "muteOff"):
+            self._is_muted = mute == "muteOn"
+
+    async def _async_ip_select_input(self, source: str, value: str) -> None:
+        """Switch to an IP Control input, leaving art mode first if needed.
+
+        inputSourceControl answers "Method not found" in art mode and for
+        ~2 s after art mode is turned off, so: artModeOff when the panel is
+        (or turns out to be) in art, then retry the switch every 0.5 s for up
+        to ~6 s while the method is unavailable.
+        """
+        client = self._ip_control
+        if client is None or not self.ip_control_ready:
+            raise CommandError(
+                f"Source {source!r} ({value}) needs IP Control: pair it under "
+                "the integration's Configure > Pair IP Control",
+                command="select_source",
+            )
+        target = value.strip().upper()
+        left_art = False
+
+        async def _leave_art() -> None:
+            nonlocal left_art
+            left_art = True
+            await client.set_art_mode(False)
+            self._revoke_art_confirmation()
+            self._state_machine.process_event(StateEvent.CMD_EXIT_ART_MODE)
+
+        try:
+            async with self._command_lock:
+                await self._debounce_locked()
+                if self.art_mode_status == ArtModeStatus.ON:
+                    await _leave_art()
+                deadline = time.monotonic() + IP_CONTROL_INPUT_RETRY_TIMEOUT
+                while True:
+                    try:
+                        await client.set_input(target)
+                        break
+                    except IPControlMethodUnavailable:
+                        if not left_art:
+                            # Art mode we did not know about.
+                            await _leave_art()
+                            continue
+                        if time.monotonic() >= deadline:
+                            raise
+                        await asyncio.sleep(IP_CONTROL_INPUT_RETRY_INTERVAL)
+                self._last_command_time = time.monotonic()
+        except IPControlUnauthorized as err:
+            self._note_ip_control_unauthorized()
+            raise CommandError(
+                "The TV rejected the IP Control token; re-pair IP Control",
+                command="select_source",
+            ) from err
+        except IPControlCommandFailed as err:
+            raise CommandError(
+                f"The TV refused input {target} (is anything connected?): {err}",
+                command="select_source",
+            ) from err
+        except IPControlError as err:
+            raise CommandError(
+                f"Failed to select {target} over IP Control: {err}",
+                command="select_source",
+            ) from err
+        self._ip_input_source = target
 
     async def _async_discover_mac(self) -> None:
         """Backfill a missing MAC from the TV's REST device info.
@@ -1600,315 +1348,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 self.entry, data={**self.entry.data, CONF_MAC: mac}
             )
 
-    def _check_st_entry_binding(self) -> None:
-        """Notice a SmartThings account that was re-added under a new id (C15).
-
-        Deleting and re-adding SmartThings while we are loaded strands us on
-        the removed entry id: both token resolution and the runtime_data
-        fallback look it up, and `_request` deliberately returns None rather
-        than raising `AuthenticationError`, so not even a reauth Repairs
-        issue fires. The domain search that heals this ran only in
-        `async_setup_entry`, so the user lost all cloud evidence and every
-        cloud command until the next restart.
-
-        Only a *better* binding triggers the reload: if nothing usable owns
-        the device there is nothing to re-bind onto, and reloading anyway
-        would loop.
-        """
-        if self._st_rebind_reload_scheduled:
-            return
-        if not self._st_enabled:
-            # Local-only (v3.5): reload onto SmartThings the moment an
-            # account that lists this TV is loaded again (e.g. after a
-            # reauth), so cloud evidence returns without a restart.
-            owner = _usable_st_entry_owning(self.hass, self._st_device_id)
-            if owner is None:
-                return
-            self._st_rebind_reload_scheduled = True
-            _LOGGER.warning(
-                "SmartThings entry %s (%s) is loaded and owns %s; reloading "
-                "to leave local-only mode",
-                owner.entry_id,
-                owner.title,
-                self._host,
-            )
-            self.hass.async_create_task(
-                self.hass.config_entries.async_reload(self.entry.entry_id)
-            )
-            return
-        st_entry = self.hass.config_entries.async_get_entry(self._st_entry_id)
-        if st_entry is not None and _is_usable_st_entry(st_entry):
-            return
-
-        _, resolved_id, owns_device = _get_smartthings_data(
-            self.hass, self._st_entry_id, self._st_device_id
-        )
-        if not owns_device or resolved_id == self._st_entry_id:
-            return
-
-        self._st_rebind_reload_scheduled = True
-        _LOGGER.warning(
-            "SmartThings entry %s no longer resolves for %s; entry %s now "
-            "owns the device. Reloading this integration to re-bind.",
-            self._st_entry_id,
-            self._host,
-            resolved_id,
-        )
-        # `async_reload` is a coroutine function: calling it without
-        # scheduling would leave the reload undone and only surface as an
-        # "coroutine was never awaited" warning.
-        self.hass.async_create_task(
-            self.hass.config_entries.async_reload(self.entry.entry_id)
-        )
-
-    def _get_status_from_runtime_data(self) -> dict | None:
-        """Read device status from SmartThings runtime_data (in-memory, webhook-updated).
-
-        This is a fallback when direct REST calls fail (e.g. stale OAuth token).
-        Returns a flattened dict matching the REST API response shape.
-        """
-        if not self._st_entry_id or not self._st_device_id:
-            return None
-        st_entry = self.hass.config_entries.async_get_entry(self._st_entry_id)
-        if not st_entry or not hasattr(st_entry, "runtime_data") or st_entry.runtime_data is None:
-            return None
-        devices = getattr(st_entry.runtime_data, "devices", {})
-        full_device = devices.get(self._st_device_id)
-        if not full_device:
-            return None
-        device_status = getattr(full_device, "status", None)
-        if not device_status:
-            return None
-        components = getattr(device_status, "components", None)
-        if not isinstance(components, dict):
-            return None
-        main = components.get("main", {})
-
-        def _get(cap, attr):
-            return main.get(cap, {}).get(attr, {}).get("value")
-
-        def _get_first(attr, *capabilities):
-            for capability in capabilities:
-                value = _get(capability, attr)
-                if value is not None:
-                    return value
-            return None
-
-        status = {}
-        switch_val = _get("switch", "switch")
-        if switch_val is not None:
-            status["switch"] = switch_val
-        # `mediaInputSource.inputSource` is a permanently-null decoy on these
-        # TVs; the real value lives under samsungvd (S#5).
-        input_source = _get_first(
-            "inputSource", "samsungvd.mediaInputSource", "mediaInputSource"
-        )
-        if input_source is not None:
-            status["inputSource"] = input_source
-        sources_map = _get_first(
-            "supportedInputSourcesMap",
-            "samsungvd.mediaInputSource",
-            "mediaInputSource",
-        )
-        if sources_map is not None:
-            status["supportedInputSourcesMap"] = sources_map
-        volume = _get("audioVolume", "volume")
-        if volume is not None:
-            status["volume"] = volume
-        mute = _get("audioMute", "mute")
-        if mute is not None:
-            status["mute"] = mute
-        tv_channel_name = _get("tvChannel", "tvChannelName")
-        if tv_channel_name is not None:
-            status["tvChannelName"] = tv_channel_name
-
-        return status if status else None
-
-    async def _async_update_smartthings_data(
-        self, *, force: bool = False
-    ) -> _SmartThingsPowerEvidence | None:
-        """Update auxiliary data and return fresh SmartThings power evidence.
-
-        Only the direct REST response can supply power evidence. The built-in
-        integration's runtime_data remains useful for source/volume metadata,
-        but it has no trustworthy freshness timestamp and must never move the
-        power state or authorize a local connection.
-
-        Args:
-            force: bypass the client's min-interval rate limiter (used while
-                a power command is in flight). The failure backoff still
-                applies.
-        """
-        if not self._st_client:
-            return None
-
-        direct_status = await self._st_client.get_device_status(force=force)
-        status = direct_status
-        if not direct_status:
-            # REST call failed (e.g. stale token). Fall back to runtime_data.
-            status = self._get_status_from_runtime_data()
-            if status and not self._st_using_runtime_fallback:
-                # Warn on the transition into the fallback: runtime_data is a
-                # webhook-fed in-memory snapshot with no staleness bound, so
-                # running on it silently would mask a dead REST path.
-                self._st_using_runtime_fallback = True
-                _LOGGER.warning(
-                    "SmartThings REST status unavailable for %s; using "
-                    "in-memory runtime_data fallback (may be stale)",
-                    self._host,
-                )
-        elif self._st_using_runtime_fallback:
-            self._st_using_runtime_fallback = False
-            _LOGGER.info("SmartThings REST status recovered for %s", self._host)
-        if not status:
-            return None
-
-        # Parse source list
-        sources_map = status.get('supportedInputSourcesMap')
-        if sources_map and isinstance(sources_map, list):
-            self._st_source_list = []
-            self._st_source_map = {}
-            for source_entry in sources_map:
-                if isinstance(source_entry, dict):
-                    source_id = source_entry.get('id')
-                    source_name = source_entry.get('name', source_id)
-                    if source_id and source_name:
-                        if source_name not in self._st_source_list:
-                            self._st_source_list.append(source_name)
-                        self._st_source_map[source_id] = source_name
-
-        # Current input source
-        source = status.get('inputSource')
-        if source:
-            self._st_input_source = str(source)
-
-        # Volume and mute
-        vol = status.get('volume')
-        if vol is not None:
-            try:
-                self._volume_level = int(vol)
-            except (ValueError, TypeError):
-                pass
-
-        mute_val = status.get('mute')
-        if mute_val is not None:
-            self._is_muted = mute_val in ("muted", True, "on")
-
-        # Untimestamped runtime_data is never power evidence.
-        if not direct_status:
-            return None
-
-        return self._classify_power_evidence(status)
-
-    def _classify_power_evidence(
-        self, status: dict
-    ) -> _SmartThingsPowerEvidence | None:
-        """D1: turn one /status document into a panel claim.
-
-        `switch=off` is the NORMAL reading for a Frame showing artwork, so it
-        is never dark on its own. Three discriminators, in order:
-
-        * `switch=on` — the TV is on an input. Note that art mode also reports
-          `switch=on` while an HDMI source is selected, so art detection when
-          the switch is on stays with the (authoritative) WebSocket art API.
-        * fresh `tvChannelName='art'` — panel lit with artwork.
-        * fresh `powerConsumption < 2W` — confirmed dark.
-        * anything else — AMBIGUOUS: "off-or-art", resolved by the state
-          machine against where the TV already was.
-        """
-        switch_val = status.get("switch")
-        switch_at = self._parse_st_timestamp(status.get("_switch_timestamp"))
-
-        if switch_val == "on":
-            return _SmartThingsPowerEvidence(
-                TVState.ON, switch_at, StateEvent.ST_SWITCH_ON
-            )
-        if switch_val != "off":
-            return None
-
-        tv_channel_name = str(status.get("tvChannelName") or "").lower()
-        art_at = self._parse_st_timestamp(
-            status.get("_tvChannelName_timestamp")
-        )
-        art_is_current = tv_channel_name == "art" and self._is_recent_observation(
-            art_at, ST_EVIDENCE_MAX_AGE
-        )
-        if art_is_current:
-            observed_at = max(
-                (value for value in (art_at, switch_at) if value is not None),
-                default=None,
-            )
-            return _SmartThingsPowerEvidence(
-                TVState.ART_MODE, observed_at, StateEvent.ST_ART_MODE
-            )
-
-        power = status.get("power_consumption")
-        power_at = self._parse_st_timestamp(
-            status.get("_power_consumption_timestamp")
-        )
-        if (
-            isinstance(power, (int, float))
-            and not isinstance(power, bool)
-            and power < ST_DARK_POWER_THRESHOLD_W
-            and self._is_recent_observation(power_at, ST_POWER_REPORT_MAX_AGE)
-            # A stale 'art' channel name that changed AFTER the last power
-            # report means the panel may have lit since; don't call it dark.
-            and (tv_channel_name != "art" or art_at is None or power_at >= art_at)
-        ):
-            observed_at = max(
-                (value for value in (power_at, switch_at) if value is not None),
-                default=None,
-            )
-            return _SmartThingsPowerEvidence(
-                TVState.OFF, observed_at, StateEvent.ST_SWITCH_OFF
-            )
-
-        return _SmartThingsPowerEvidence(
-            TVState.STANDBY, switch_at, StateEvent.ST_SWITCH_OFF_AMBIGUOUS
-        )
-
     # =========================================================================
     # Power Control
     # =========================================================================
-
-    def _note_st_auth_failure(self, err: Exception) -> None:
-        """Surface a SmartThings auth failure once per streak (+ Repairs issue)."""
-        if self._st_auth_failed:
-            return
-        self._st_auth_failed = True
-        _LOGGER.warning(
-            "SmartThings authentication failed for %s; cloud features degraded "
-            "until the SmartThings integration is reauthorized: %s",
-            self._host,
-            err,
-        )
-        ir.async_create_issue(
-            self.hass,
-            DOMAIN,
-            f"st_auth_failed_{self.entry.entry_id}",
-            is_fixable=False,
-            severity=ir.IssueSeverity.ERROR,
-            translation_key="smartthings_auth_failed",
-        )
-
-    def _clear_st_auth_failure(self) -> None:
-        """Clear the auth-failure streak on POSITIVE evidence only (S#6)."""
-        if not self._st_auth_failed:
-            return
-        self._st_auth_failed = False
-        ir.async_delete_issue(
-            self.hass, DOMAIN, f"st_auth_failed_{self.entry.entry_id}"
-        )
-
-    async def _async_st_online(self, force: bool = False) -> bool | None:
-        """Check SmartThings device health; None means unknown."""
-        if not self._st_client:
-            return None
-        try:
-            return await self._st_client.async_is_online(force=force)
-        except Exception as err:
-            _LOGGER.debug("SmartThings health check failed: %s", err)
-            return None
 
     async def _async_wol_broadcasts(self) -> list[str]:
         """Broadcast addresses of HA's own subnets that contain the TV.
@@ -1963,45 +1405,37 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("Directed WoL to %s failed: %s", self._host, err)
 
     async def async_power_on(self) -> None:
-        """Turn on the TV."""
-        # Force a fresh health check for command paths: a cloud command to an
-        # OFFLINE device is accepted by the API but silently dropped.
-        st_online = await self._async_st_online(force=True)
+        """Turn on the TV.
 
-        # A remembered ART_MODE is not licence to dispatch exit-art-mode. On
-        # `switch=off` the LS03B cannot separate art from dark (no
-        # powerConsumption, tvChannelName stale), so the machine can sit in
-        # ART_MODE while the panel is physically dark — and sending
-        # set_input_source there aims an exit-art-mode command at a dark TV
-        # instead of powering it on.
-        #
-        # v3.3.1 gated this on `_power_truth_source != cached`, which is the
-        # wrong signal: that field is bookkeeping written by nine sites
-        # across four unrelated concerns, and a single `switch=on` document
-        # observed while the machine is stuck in ART_MODE re-armed the very
-        # defect the guard shipped to fix (C1). Ask the panel-state question
-        # directly instead. An unconfirmed panel simply falls through to the
+        From a confirmed-lit art panel this means "leave art mode": IP
+        Control artModeOff when paired, else KEY_POWER over the remote
+        channel. Otherwise: IP Control powerOn when paired and the TV's
+        network answered the last REST read (network standby — from deep
+        sleep port 1516 answers nothing), then ALWAYS Wake-on-LAN, which is
+        what reaches a TV whose network is down.
+        """
+        # A remembered ART_MODE is not licence to dispatch exit-art-mode: it
+        # can outlive the panel going dark. Ask the panel-state question
+        # directly (C1). An unconfirmed panel simply falls through to the
         # real power-on below, which reaches a lit art panel just as well.
         if self.art_panel_confirmed:
-            # Exit art mode
-            if self._st_client and st_online is not False and self._st_input_source:
-                st_ok = False
+            if self.ip_control_ready and self._ip_control is not None:
                 try:
-                    st_ok = await self._st_client.set_input_source(self._st_input_source)
-                except AuthenticationError as err:
+                    await self._ip_control.set_art_mode(False)
+                except IPControlUnauthorized:
+                    self._note_ip_control_unauthorized()
+                except IPControlError as err:
                     _LOGGER.warning(
-                        "SmartThings auth failed exiting art mode on %s; "
-                        "falling back to KEY_POWER: %s",
+                        "IP Control artModeOff failed on %s; trying "
+                        "KEY_POWER: %s",
                         self._host,
                         err,
                     )
-                if st_ok:
+                else:
+                    self._revoke_art_confirmation()
                     self._state_machine.process_event(StateEvent.CMD_POWER_ON)
-                    await asyncio.sleep(2)
                     await self.async_request_refresh()
                     return
-                # Command failed - the TV is still in art mode; fall through
-                # to the WebSocket KEY_POWER path instead of claiming success.
 
             # remote_connected, not is_connected: KEY_POWER needs only the
             # remote channel, which can be alive while the art channel — and
@@ -2018,46 +1452,37 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 )
 
         # Normal power on
-        if self._st_client:
-            if st_online is False:
-                _LOGGER.warning(
-                    "SmartThings reports %s offline; skipping cloud power-on "
-                    "(would be dropped), falling back to Wake-on-LAN",
-                    self._host,
+        ip_sent = False
+        if (
+            self.ip_control_ready
+            and self._ip_control is not None
+            and self._last_local_power_state is not None
+        ):
+            try:
+                await asyncio.wait_for(
+                    self._ip_control.set_power(True),
+                    timeout=IP_CONTROL_POWER_ON_TIMEOUT,
                 )
-            else:
-                st_ok = False
-                try:
-                    st_ok = await self._st_client.power_on()
-                except AuthenticationError as err:
-                    # An expired grant must trigger the WoL fallback, not
-                    # escape and kill the whole power-on.
-                    _LOGGER.warning(
-                        "SmartThings auth failed for power-on of %s; "
-                        "falling back to Wake-on-LAN: %s",
-                        self._host,
-                        err,
-                    )
-                if st_ok:
-                    self._st_client.invalidate_health_cache()
-                    self._state_machine.process_event(StateEvent.CMD_POWER_ON)
-                    # Without this the next poll is up to OFF_UPDATE_INTERVAL
-                    # (60s) away, and the transition times out at 45s before
-                    # anything ever tries to confirm it (C#3).
-                    await self.async_request_refresh()
-                    return
+                ip_sent = True
+            except IPControlUnauthorized:
+                self._note_ip_control_unauthorized()
+            except (IPControlError, asyncio.TimeoutError, TimeoutError) as err:
+                _LOGGER.debug(
+                    "IP Control powerOn on %s failed: %s", self._host, err
+                )
 
         if self._mac:
             broadcasts = await self._async_wol_broadcasts()
             await self.hass.async_add_executor_job(self._send_wol, broadcasts)
-            if self._st_client:
-                self._st_client.invalidate_health_cache()
-            self._state_machine.process_event(StateEvent.CMD_POWER_ON)
             _LOGGER.info("Sent WoL packets to %s (%s)", self._mac, self._host)
-            await self.async_request_refresh()
-            return
+        elif not ip_sent:
+            raise CommandError("Failed to power on TV", command="power_on")
 
-        raise CommandError("Failed to power on TV", command="power_on")
+        self._state_machine.process_event(StateEvent.CMD_POWER_ON)
+        # Without this the next poll is up to OFF_UPDATE_INTERVAL (60s)
+        # away, and the transition times out at 45s before anything ever
+        # tries to confirm it (C#3).
+        await self.async_request_refresh()
 
     async def _async_local_hold_power_off(self) -> bool:
         """Hold KEY_POWER until the TV itself leaves "on" (v3.5.2).
@@ -2085,7 +1510,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         `disconnect()` serialises on the manager's connect lock, so a
         post-command teardown queues behind an in-flight handshake — a
         measured 16.4s on an unpaired TV (2026-08-23), all of it after the
-        command itself had already succeeded at the cloud.
+        command itself had already succeeded.
 
         `asyncio.wait_for` is the wrong tool: it would cancel the teardown,
         possibly while it holds the lock mid-tear-down, which is precisely
@@ -2104,87 +1529,55 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         await self._ws_manager.disconnect(notify=False)
 
     async def async_power_off(self) -> None:
-        """Turn off the TV."""
+        """Turn off the TV.
+
+        IP Control powerOff when paired (standby in <2 s, no bounce). Else,
+        or when it fails, a HELD KEY_POWER (v3.5.2), which takes a Frame
+        fully off from the TV input and from art mode alike — only from a
+        confirmed-lit panel, because with anything less there is nothing to
+        hold the key against. A plain KEY_POWER click is never used: it only
+        toggles a Frame into art, and from a lit art panel it turns the TV
+        ON (W#9).
+        """
         # Signal power-off to state machine FIRST (prevents WebSocket event confusion)
         self._state_machine.process_event(StateEvent.CMD_POWER_OFF)
 
-        # Try SmartThings (preferred - truly powers off)
-        if self._st_client:
-            st_ok = False
+        if self.ip_control_ready and self._ip_control is not None:
             try:
-                st_ok = await self._st_client.power_off()
-            except AuthenticationError as err:
-                # Must not escape: the KEY_POWER fallback below is exactly
-                # for this case.
+                await self._ip_control.set_power(False)
+            except IPControlUnauthorized:
+                self._note_ip_control_unauthorized()
+            except IPControlError as err:
                 _LOGGER.warning(
-                    "SmartThings auth failed for power-off of %s; "
-                    "trying KEY_POWER: %s",
+                    "IP Control powerOff failed on %s; trying held KEY_POWER: %s",
                     self._host,
                     err,
                 )
-            if st_ok:
-                self._st_client.invalidate_health_cache()
+            else:
                 await self._async_release_session_after_command()
-                _LOGGER.info("SmartThings power off sent to %s", self._host)
+                _LOGGER.info("IP Control power off sent to %s", self._host)
                 # Resolve POWERING_OFF promptly instead of leaving the entity
                 # on a pending command for a whole poll interval (C#7).
                 await self.async_request_refresh()
                 return
-            _LOGGER.warning("SmartThings power off failed, trying KEY_POWER")
 
-        # Local-only (v3.5): a HELD KEY_POWER powers a Frame fully off from
-        # the TV input and from art mode alike, so unlike the click below it
-        # is safe from a lit art panel. Only on a confirmed-lit panel: with
-        # anything less there is nothing to hold the key against.
-        local_attempted = False
         if (
-            self.local_only
-            and self._ws_manager.remote_connected
+            self._ws_manager.remote_connected
             and self.tv_state in (TVState.ON, TVState.ART_MODE)
         ):
-            local_attempted = True
             if await self._async_local_hold_power_off():
                 await self._async_release_session_after_command()
                 _LOGGER.info("Held KEY_POWER took %s to standby", self._host)
                 await self.async_request_refresh()
                 return
             _LOGGER.warning("Held KEY_POWER did not power off %s", self._host)
-
-        # Fallback to KEY_POWER — only when the remote channel is usable
-        # (C18: that channel is all a key needs, and it can outlive the art
-        # channel) AND the TV is POSITIVELY confirmed fully on, which is the
-        # one state where KEY_POWER drops the panel instead of lighting it
-        # up (W#9).
-        #
-        # The guard is positive on purpose: `art_mode_status` is UNAVAILABLE
-        # for OFF / STANDBY / UNKNOWN, so "not ON" silently included the
-        # ambiguous off-or-art STANDBY — and if that panel is actually
-        # showing art, KEY_POWER turns the TV fully ON. That is the 3am wake.
-        if local_attempted:
-            # The click below only toggles a Frame into art mode; after a
-            # failed local hold that would be a wrong result, not a fallback.
-            pass
-        elif self._ws_manager.remote_connected:
-            if self.art_mode_status != ArtModeStatus.OFF:
-                _LOGGER.warning(
-                    "Skipping KEY_POWER power-off for %s: the panel is not "
-                    "confirmed fully on (art mode status %s), and KEY_POWER "
-                    "would turn the TV on from art mode",
-                    self._host,
-                    self.art_mode_status.value,
-                )
-            else:
-                success = await self._ws_manager.send_key("KEY_POWER")
-                if success:
-                    if self._st_client:
-                        self._st_client.invalidate_health_cache()
-                    await self._async_release_session_after_command()
-                    _LOGGER.info("KEY_POWER sent to %s", self._host)
-                    await self.async_request_refresh()
-                    return
-                _LOGGER.warning("KEY_POWER fallback failed for %s", self._host)
         else:
-            _LOGGER.debug("Skipping KEY_POWER - WebSocket not connected")
+            _LOGGER.debug(
+                "Skipping held KEY_POWER for %s: remote channel %s, state %s",
+                self._host,
+                "up" if self._ws_manager.remote_connected else "down",
+                self.tv_state.value,
+            )
 
         # Every method failed. Drop the pending intent immediately so callers
         # and diagnostics do not retain a transition that was never sent.
@@ -2315,17 +1708,50 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return True
 
     async def async_set_art_mode(self, enabled: bool) -> bool:
-        """Toggle art mode. Returns False when the toggle was refused.
+        """Enter/leave art mode. Returns False when the toggle was refused.
 
-        The guards are re-evaluated INSIDE `_command_lock` (W#8): unlocked,
-        two concurrent callers both read the pre-toggle state, both pass, and
-        the second KEY_POWER undoes the first.
+        IP Control (when paired) sets art mode absolutely, so it is used on
+        any lit panel. Without it the only route is a KEY_POWER toggle, whose
+        guards are re-evaluated INSIDE `_command_lock` (W#8): unlocked, two
+        concurrent callers both read the pre-toggle state, both pass, and the
+        second KEY_POWER undoes the first.
 
         A refusal is deliberate — KEY_POWER at a panel that is not confirmed
         fully on would wake a dark TV rather than switch it into art — but it
         is still a no-op, and the caller has to be able to tell it apart from
         a dispatched command (C9).
         """
+        if (
+            self.ip_control_ready
+            and self._ip_control is not None
+            and self.tv_state in (TVState.ON, TVState.ART_MODE)
+        ):
+            try:
+                async with self._command_lock:
+                    await self._debounce_locked()
+                    await self._ip_control.set_art_mode(enabled)
+                    if enabled:
+                        self._state_machine.process_event(
+                            StateEvent.CMD_ENTER_ART_MODE
+                        )
+                    else:
+                        self._revoke_art_confirmation()
+                        self._state_machine.process_event(
+                            StateEvent.CMD_EXIT_ART_MODE
+                        )
+            except IPControlUnauthorized:
+                self._note_ip_control_unauthorized()
+            except IPControlError as err:
+                _LOGGER.warning(
+                    "IP Control art mode %s failed on %s; trying KEY_POWER: %s",
+                    "on" if enabled else "off",
+                    self._host,
+                    err,
+                )
+            else:
+                await self.async_request_refresh()
+                return True
+
         async with self._command_lock:
             if not self._art_mode_toggle_needed(enabled):
                 return False
@@ -2343,52 +1769,42 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         return True
 
     async def async_select_source(self, source: str) -> None:
-        """Select input source."""
-        if source == "Art Mode":
+        """Select an input source from the options source list.
+
+        A source's value is one of:
+        - `ART_MODE` (the "Art Mode" source): enter art mode,
+        - an IP Control input (`HDMI1`..`HDMI4`, `TV`): inputSourceControl,
+          leaving art mode first — needs IP Control to be paired (v3.7),
+        - `NOOP`: accept the source without sending anything (v3.6),
+        - a key or `+` key sequence sent over the remote WebSocket (v3.6).
+        A bare IP Control input name that is not in the list is accepted
+        too (`select_source: HDMI2`).
+        """
+        if source == ART_MODE_SOURCE:
             await self.async_set_art_mode(True)
-            self._current_source = "Art Mode"
+            self._current_source = ART_MODE_SOURCE
             return
 
-        # Find SmartThings source ID
-        target_st_id = None
-        if self._st_client:
-            for source_id, display_name in self._st_source_map.items():
-                if display_name == source or source_id == source:
-                    target_st_id = source_id
-                    break
+        value = str(self._default_source_list.get(source) or "").strip()
+        if not value and is_ip_control_input(source):
+            value = source.strip()
 
-        if target_st_id and self._st_input_source == target_st_id:
+        if is_ip_control_input(value):
+            await self._async_ip_select_input(source, value)
             self._current_source = source
+            await self.async_request_refresh()
             return
 
-        if self.art_mode_status == ArtModeStatus.ON:
-            await self.async_set_art_mode(False)
-            await asyncio.sleep(1)
-
-        if self._st_client and target_st_id:
-            st_ok = False
-            try:
-                st_ok = await self._st_client.set_input_source(target_st_id)
-            except AuthenticationError as err:
-                _LOGGER.warning(
-                    "SmartThings auth failed selecting source on %s; "
-                    "falling back to remote key: %s",
-                    self._host,
-                    err,
-                )
-            if st_ok:
-                self._current_source = source
-                await self.async_request_refresh()
-                return
-
-        # Fallback to the configured key, key sequence or NOOP (v3.6).
-        key = (self._default_source_list.get(source) or "").strip()
-        if key.upper() == SOURCE_NOOP:
+        if value.upper() == SOURCE_NOOP:
             self._current_source = source
             self.async_update_listeners()
             return
-        if key.startswith("KEY_"):
-            await self._async_send_key_sequence(key)
+
+        if value.upper().startswith("KEY_"):
+            if self.art_mode_status == ArtModeStatus.ON:
+                await self.async_set_art_mode(False)
+                await asyncio.sleep(1)
+            await self._async_send_key_sequence(value)
             self._current_source = source
             await self.async_request_refresh()
             return
@@ -2560,25 +1976,24 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     async def async_set_mute(self, mute: bool) -> None:
         """Set absolute mute state.
 
-        SmartThings-first (it has real mute/unmute commands); the WebSocket
+        IP Control muteControl when paired (an absolute set); the WebSocket
         KEY_MUTE is a toggle, so it is only a safe fallback when the current
         state is known and differs from the target.
         """
-        if self._st_client:
-            st_ok = False
+        if self.ip_control_ready and self._ip_control is not None:
             try:
-                st_ok = await (
-                    self._st_client.mute() if mute else self._st_client.unmute()
-                )
-            except AuthenticationError as err:
+                await self._ip_control.set_mute(mute)
+            except IPControlUnauthorized:
+                self._note_ip_control_unauthorized()
+            except IPControlError as err:
                 _LOGGER.warning(
-                    "SmartThings auth failed for mute on %s; "
-                    "falling back to KEY_MUTE: %s",
+                    "IP Control mute failed on %s; falling back to KEY_MUTE: %s",
                     self._host,
                     err,
                 )
-            if st_ok:
+            else:
                 self._is_muted = mute
+                self.async_update_listeners()
                 return
 
         if self._is_muted == mute:
@@ -2590,26 +2005,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         raise CommandError("Failed to set mute", command="set_mute")
 
     async def async_set_volume_level(self, level: int) -> bool:
-        """Set volume level via SmartThings API.
+        """Set an absolute volume level (0-100) over IP Control.
 
-        Args:
-            level: Volume level (0-100)
-
-        Returns:
-            True on success, False if SmartThings unavailable or call failed.
+        Returns False when IP Control is not paired or the call failed; the
+        media player then approximates with volume keys.
         """
-        if self._st_client:
-            try:
-                if await self._st_client.set_volume(level):
-                    self._volume_level = level
-                    return True
-            except AuthenticationError as err:
-                _LOGGER.warning(
-                    "SmartThings auth failed setting volume on %s: %s",
-                    self._host,
-                    err,
-                )
-        return False
+        if not self.ip_control_ready or self._ip_control is None:
+            return False
+        try:
+            await self._ip_control.set_volume(level)
+        except IPControlUnauthorized:
+            self._note_ip_control_unauthorized()
+            return False
+        except IPControlError as err:
+            _LOGGER.warning(
+                "IP Control volume set failed on %s: %s", self._host, err
+            )
+            return False
+        self._volume_level = level
+        self.async_update_listeners()
+        return True
 
     async def async_set_motion_sensitivity(self, sensitivity: str) -> None:
         """Set motion sensor sensitivity.
@@ -2646,13 +2061,11 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Nothing owns these Repairs issues once the entry is gone (S#7).
         for issue_id in (
-            f"st_auth_failed_{self.entry.entry_id}",
-            f"no_power_evidence_{self.entry.entry_id}",
+            f"ip_control_unauthorized_{self.entry.entry_id}",
             f"websocket_unauthorized_{self.entry.entry_id}",
         ):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
-        self._st_auth_failed = False
-        self._no_evidence_issue_active = False
+        self._ip_control_auth_failed = False
         self._ws_pairing_issue_active = False
 
         try:
@@ -2673,16 +2086,17 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             "state_machine": self._state_machine.get_stats(),
             "websocket": self._ws_manager.get_stats(),
             "art_api": self._art_api.get_stats() if self._art_api else None,
-            "smartthings": self._st_client.get_stats() if self._st_client else None,
-            "st_auth_failed": self._st_auth_failed,
-            "st_using_runtime_fallback": self._st_using_runtime_fallback,
+            "ip_control": {
+                "paired": self.ip_control_paired,
+                "auth_failed": self._ip_control_auth_failed,
+                "input_source": self._ip_input_source,
+            },
+            "last_local_power_state": self._last_local_power_state,
             # v3.3 power truth
             "panel_state": self.panel_state,
             "power_source_of_truth": self.power_source_of_truth,
             "pending_command": self.pending_command,
-            "unreadable_polls": self._unreadable_polls,
-            "no_evidence_polls": self._no_evidence_polls,
-            "last_st_power_timestamp": self._last_st_power_timestamp,
+            "local_unreachable_polls": self._local_unreachable_polls,
             # The signal `async_power_on` actually gates on (C1). The
             # v3.3.1 investigation ran on `power_source_of_truth` being
             # visible here; the guard's real input needs to be too.

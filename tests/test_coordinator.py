@@ -1,13 +1,12 @@
 """Tests for Samsung Frame Art Mode v2 coordinator behavior."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from samsung_frame_art_v2.const import DOMAIN, TVState
+from samsung_frame_art_v2.const import DOMAIN
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
 from samsung_frame_art_v2.core.errors import CommandError
 from samsung_frame_art_v2.core.state_machine import StateEvent
@@ -15,62 +14,6 @@ from samsung_frame_art_v2.device_trigger import async_get_triggers
 from samsung_frame_art_v2.media_player import FrameTVMediaPlayer
 
 from .conftest import build_entry as _build_entry, build_hass as _build_hass
-
-
-class TestCoordinatorStateParsing:
-    """Test SmartThings state parsing."""
-
-    @pytest.mark.asyncio
-    async def test_tvchannelname_art_beats_input_source_and_switch(self) -> None:
-        """Art mode wins even if SmartThings also reports HDMI and switch off.
-
-        v3.3 (D1): the art hint must be CURRENT. `tvChannelName` reports the
-        time of its last change and goes stale for months on some models, so
-        an art claim now carries a fresh `_tvChannelName_timestamp`.
-        """
-        coordinator = SamsungFrameCoordinator(_build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1")
-        coordinator._st_client = MagicMock()
-        coordinator._st_client.get_device_status = AsyncMock(
-            return_value={
-                "tvChannelName": "art",
-                "switch": "off",
-                "inputSource": "HDMI5",
-                "_tvChannelName_timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-
-        evidence = await coordinator._async_update_smartthings_data()
-
-        assert evidence is not None
-        assert evidence.state == TVState.ART_MODE
-        assert coordinator.tv_state == TVState.UNKNOWN
-
-    @pytest.mark.asyncio
-    async def test_switch_off_without_art_is_ambiguous_not_off(self) -> None:
-        """v3.3 (D1): `switch=off` alone is "off-or-art", never dark.
-
-        This test asserted `TVState.OFF` in v3.2.1 — that claim, made from
-        evidence that cannot distinguish a lit art panel from a dark one, is
-        the root of the incident this release fixes. Confirmed dark now needs
-        a discriminator (fresh sub-2W draw); see
-        `test_power_truth_v33.py::TestD1Classifier`.
-        """
-        coordinator = SamsungFrameCoordinator(_build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1")
-        coordinator._st_client = MagicMock()
-        coordinator._st_client.get_device_status = AsyncMock(
-            return_value={
-                "tvChannelName": "",
-                "switch": "off",
-                "inputSource": "HDMI1",
-            }
-        )
-
-        evidence = await coordinator._async_update_smartthings_data()
-
-        assert evidence is not None
-        assert evidence.state == TVState.STANDBY
-        assert evidence.event == StateEvent.ST_SWITCH_OFF_AMBIGUOUS
-        assert coordinator.tv_state == TVState.UNKNOWN
 
 
 class TestMediaPlayerPowerSemantics:
@@ -96,8 +39,7 @@ class TestCommandFailures:
     @pytest.mark.asyncio
     async def test_select_source_raises_when_unknown_source(self) -> None:
         """Source selection failures surface as command errors."""
-        coordinator = SamsungFrameCoordinator(_build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1")
-        coordinator._st_client = None
+        coordinator = SamsungFrameCoordinator(_build_hass(), _build_entry())
         coordinator._default_source_list = {}
 
         with pytest.raises(CommandError):
@@ -159,22 +101,25 @@ class TestC18RemoteChannelFallbacks:
         from samsung_frame_art_v2.core.state_machine import TVPowerState
 
         coordinator = SamsungFrameCoordinator(
-            _build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1"
+            _build_hass(), _build_entry()
         )
-        coordinator._st_client = None
         coordinator._state_machine.force_state(TVPowerState.ON, source="test")
 
         ws = MagicMock()
         ws.is_connected = False  # art session down...
         ws.remote_connected = True  # ...but the remote channel is alive
         ws.connect_in_progress = False
-        ws.send_key = AsyncMock(return_value=True)
+        ws.press_key = AsyncMock(return_value=True)
         ws.disconnect = AsyncMock()
         coordinator._ws_manager = ws
+        # The held KEY_POWER (v3.5.2) ends once REST stops saying "on".
+        coordinator._async_read_local_power_state = AsyncMock(
+            return_value="standby"
+        )
 
         await coordinator.async_power_off()
 
-        ws.send_key.assert_awaited_once_with("KEY_POWER")
+        ws.press_key.assert_awaited_once_with("KEY_POWER")
 
 
 class TestPowerOnConfirmDoesNotRefutePendingWake:
@@ -194,7 +139,7 @@ class TestPowerOnConfirmDoesNotRefutePendingWake:
         from samsung_frame_art_v2.core.state_machine import TVPowerState
 
         coordinator = SamsungFrameCoordinator(
-            _build_hass(), _build_entry(), st_data=object(), st_entry_id="st-entry-1"
+            _build_hass(), _build_entry()
         )
         coordinator._state_machine.force_state(TVPowerState.OFF, source="test")
         coordinator._state_machine.process_event(StateEvent.CMD_POWER_ON)

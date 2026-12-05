@@ -1,8 +1,11 @@
 """Tests for the Samsung Frame Art Mode v2 config flow.
 
-The v3.3 rewrite (task 6) changed three things that this file pins down:
+Pinned down here:
 
-* identity is claimed from the SmartThings device id, not the IP (D4/P#4),
+* identity is claimed from a stable device id, not the IP (D4/P#4) — since
+  v3.7 (no SmartThings) the TV's own REST uuid for new entries, while
+  existing entries keep their stored SmartThings device id,
+* the IP Control pairing step (v3.7) and the options-flow re-pair item,
 * the connection test is `SamsungTVAsyncRest.rest_device_info()` on port 8001
   instead of a raw TCP connect to 8002/8001 — it actually proves the address
   belongs to the TV that was selected, and it fills in the MAC/model/port
@@ -12,33 +15,38 @@ The v3.3 rewrite (task 6) changed three things that this file pins down:
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 
+from samsung_frame_art_v2.api.ip_control import (
+    IPControlCommandFailed,
+    IPControlUnreachable,
+)
 from samsung_frame_art_v2.config_flow import (
     SamsungFrameArtConfigFlow,
     SamsungFrameArtOptionsFlow,
-    _extract_st_mac,
-    _get_smartthings_tv_devices,
     _normalise_mac,
     _parse_rest_device_info,
 )
 from samsung_frame_art_v2.const import (
     CONF_HOST,
+    CONF_IP_CONTROL_TOKEN,
     CONF_MAC,
     CONF_MODEL,
     CONF_PORT,
     CONF_SMARTTHINGS_DEVICE_ID,
     CONF_SW_VERSION,
     CONF_TOKEN_FILE,
+    CONF_TV_UUID,
 )
 
 
 ST_DEVICE_ID = "96a8b1c0-1111-2222-3333-444455556666"
+TV_UUID = "0a1b2c3d-0000-1111-2222-333344445555"
+FAKE_TOKEN = "fake-ip-control-token"
 TV_MAC = "aa:bb:cc:dd:ee:ff"
 OTHER_MAC = "11:22:33:44:55:66"
 
@@ -52,22 +60,33 @@ def _rest_payload(mac: str = TV_MAC, token_auth: str = "true") -> dict:
             "firmwareVersion": "T-PTMDEUC-1420.3",
             "TokenAuthSupport": token_auth,
             "PowerState": "on",
+            "duid": f"uuid:{TV_UUID}",
         },
-        "id": "uuid:abc",
+        "id": f"uuid:{TV_UUID}",
     }
 
 
-def _build_flow(mac: str | None = TV_MAC) -> SamsungFrameArtConfigFlow:
+def _build_flow(existing: list | None = None) -> SamsungFrameArtConfigFlow:
     flow = SamsungFrameArtConfigFlow()
     flow.hass = MagicMock()
     flow.hass.config.path = lambda name: f"/config/{name}"
     flow.context = {"source": "user"}
     flow.hass.config_entries.async_entry_for_domain_unique_id.return_value = None
-    flow._selected_device_id = ST_DEVICE_ID
-    flow._selected_device_name = "Living Room TV"
-    flow._selected_st_entry_id = "st-entry-1"
-    flow._selected_device_mac = mac
+    flow.hass.config_entries.async_entries.return_value = existing or []
     return flow
+
+
+def _patch_pairing(result):
+    """Patch the IP Control client the flow pairs with."""
+    client = MagicMock()
+    if isinstance(result, Exception):
+        client.async_create_access_token = AsyncMock(side_effect=result)
+    else:
+        client.async_create_access_token = AsyncMock(return_value=result)
+    return patch(
+        "samsung_frame_art_v2.config_flow.IPControlClient",
+        MagicMock(return_value=client),
+    ), client
 
 
 def _patch_rest(payload: dict | Exception):
@@ -88,80 +107,6 @@ def _patch_rest(payload: dict | Exception):
     )
 
 
-class TestSmartThingsDeviceDiscovery:
-    """Test SmartThings device discovery helpers."""
-
-    def test_get_smartthings_tv_devices_discovers_tv_objects(self) -> None:
-        """Samsung TV devices are extracted from SmartThings runtime data."""
-        tv_device = SimpleNamespace(
-            device=SimpleNamespace(
-                device_type_name="Samsung OCF TV",
-                label="Living Room Frame",
-            )
-        )
-        sensor_device = SimpleNamespace(
-            device=SimpleNamespace(
-                device_type_name="Motion Sensor",
-                label="Hall Sensor",
-            )
-        )
-
-        st_entry = MagicMock()
-        st_entry.entry_id = "st-entry-1"
-        st_entry.runtime_data = SimpleNamespace(
-            devices={
-                "tv-1": tv_device,
-                "sensor-1": sensor_device,
-            }
-        )
-
-        hass = MagicMock()
-        hass.config_entries.async_entries.return_value = [st_entry]
-
-        devices = _get_smartthings_tv_devices(hass)
-
-        assert devices == {
-            "tv-1": {
-                "name": "Living Room Frame",
-                "device_type": "Samsung OCF TV",
-                "st_entry_id": "st-entry-1",
-                # SmartThings rarely publishes one; None is the normal case.
-                "mac": None,
-            }
-        }
-
-    def test_get_smartthings_tv_devices_supports_dict_devices(self) -> None:
-        """Device discovery handles dict-style SmartThings payloads."""
-        st_entry = MagicMock()
-        st_entry.entry_id = "st-entry-2"
-        st_entry.runtime_data = SimpleNamespace(
-            devices={
-                "tv-2": {
-                    "deviceTypeName": "TV",
-                    "label": "Bedroom Frame",
-                }
-            }
-        )
-
-        hass = MagicMock()
-        hass.config_entries.async_entries.return_value = [st_entry]
-
-        devices = _get_smartthings_tv_devices(hass)
-
-        assert devices["tv-2"]["name"] == "Bedroom Frame"
-        assert devices["tv-2"]["device_type"] == "TV"
-        assert devices["tv-2"]["st_entry_id"] == "st-entry-2"
-
-    def test_smartthings_mac_is_extracted_when_present(self) -> None:
-        device = SimpleNamespace(
-            device=SimpleNamespace(ocf=SimpleNamespace(mac_address=TV_MAC.upper()))
-        )
-        assert _extract_st_mac(device) == TV_MAC
-
-    def test_smartthings_mac_is_none_when_absent(self) -> None:
-        assert _extract_st_mac(SimpleNamespace()) is None
-
-
 class TestRestParsing:
     def test_parse_rest_device_info(self) -> None:
         details = _parse_rest_device_info(_rest_payload())
@@ -170,6 +115,7 @@ class TestRestParsing:
         assert details["sw_version"] == "T-PTMDEUC-1420.3"
         assert details["token_auth"] is True
         assert details["power_state"] == "on"
+        assert details["uuid"] == TV_UUID
 
     def test_unknown_firmware_is_dropped(self) -> None:
         payload = _rest_payload()
@@ -187,116 +133,145 @@ class TestRestParsing:
         assert _normalise_mac("AA-BB-CC-DD-EE-FF") == TV_MAC
 
 
-class TestIdentityAndDuplicates:
+class TestUserStep:
     @pytest.mark.asyncio
-    async def test_unique_id_is_the_smartthings_device_id(self) -> None:
+    async def test_happy_path_reads_identity_and_goes_to_pairing(self) -> None:
         flow = _build_flow()
-        flow._st_devices = {
-            ST_DEVICE_ID: {
-                "name": "Living Room TV",
-                "device_type": "Samsung OCF TV",
-                "st_entry_id": "st-entry-1",
-                "mac": TV_MAC,
-            }
-        }
-
-        result = await flow.async_step_select_device({"device": ST_DEVICE_ID})
-
-        assert flow.unique_id == ST_DEVICE_ID
-        assert result["type"] is FlowResultType.FORM
-        assert result["step_id"] == "tv_network"
-
-    @pytest.mark.asyncio
-    async def test_duplicate_device_aborts(self) -> None:
-        flow = _build_flow()
-        flow._st_devices = {
-            ST_DEVICE_ID: {
-                "name": "Living Room TV",
-                "device_type": "Samsung OCF TV",
-                "st_entry_id": "st-entry-1",
-                "mac": TV_MAC,
-            }
-        }
-        flow.hass.config_entries.async_entry_for_domain_unique_id.return_value = (
-            MagicMock()
-        )
-
-        with pytest.raises(AbortFlow) as err:
-            await flow.async_step_select_device({"device": ST_DEVICE_ID})
-
-        assert err.value.reason == "already_configured"
-
-
-class TestRestValidation:
-    @pytest.mark.asyncio
-    async def test_happy_path_populates_mac_model_and_port(self) -> None:
-        flow = _build_flow(mac=None)
         rest_patch, session_patch, rest_cls = _patch_rest(_rest_payload())
 
         with rest_patch, session_patch:
-            result = await flow.async_step_tv_network(
+            result = await flow.async_step_user(
                 {CONF_HOST: "192.168.1.30", "name": "Living Room TV"}
             )
 
-        assert result["type"] is FlowResultType.CREATE_ENTRY
-        assert result["version"] == 2
-        data = result["data"]
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "ip_control"
+        # Identity is the TV's own uuid, never the IP.
+        assert flow.unique_id == TV_UUID
+        data = flow._data
         assert data[CONF_HOST] == "192.168.1.30"
         assert data[CONF_MAC] == TV_MAC
         assert data[CONF_PORT] == 8002
         assert data[CONF_MODEL] == "QN65LS03B"
         assert data[CONF_SW_VERSION] == "T-PTMDEUC-1420.3"
-        assert data[CONF_SMARTTHINGS_DEVICE_ID] == ST_DEVICE_ID
-        # Token path is derived from the device id, never the IP.
+        assert data[CONF_TV_UUID] == TV_UUID
+        assert CONF_SMARTTHINGS_DEVICE_ID not in data
         assert "192_168_1_30" not in data[CONF_TOKEN_FILE]
-        assert ST_DEVICE_ID.replace("-", "_") in data[CONF_TOKEN_FILE]
+        assert TV_UUID.replace("-", "_") in data[CONF_TOKEN_FILE]
         # Validation goes to the REST port, not the WebSocket ports.
         assert rest_cls.call_args.kwargs["port"] == 8001
 
     @pytest.mark.asyncio
+    async def test_mac_is_the_identity_when_the_tv_reports_no_uuid(self) -> None:
+        payload = _rest_payload()
+        del payload["device"]["duid"]
+        del payload["id"]
+        flow = _build_flow()
+        rest_patch, session_patch, _cls = _patch_rest(payload)
+        with rest_patch, session_patch:
+            await flow.async_step_user({CONF_HOST: "192.168.1.30"})
+        assert flow.unique_id == TV_MAC
+
+    @pytest.mark.asyncio
     async def test_legacy_tv_gets_port_8001(self) -> None:
-        flow = _build_flow(mac=None)
+        flow = _build_flow()
         rest_patch, session_patch, _cls = _patch_rest(
             _rest_payload(token_auth="false")
         )
-
         with rest_patch, session_patch:
-            result = await flow.async_step_tv_network({CONF_HOST: "192.168.1.31"})
-
-        assert result["data"][CONF_PORT] == 8001
+            await flow.async_step_user({CONF_HOST: "192.168.1.31"})
+        assert flow._data[CONF_PORT] == 8001
 
     @pytest.mark.asyncio
     async def test_unreachable_host_shows_cannot_connect(self) -> None:
         flow = _build_flow()
         rest_patch, session_patch, _cls = _patch_rest(OSError("no route"))
-
         with rest_patch, session_patch:
-            result = await flow.async_step_tv_network({CONF_HOST: "192.168.1.99"})
-
+            result = await flow.async_step_user({CONF_HOST: "192.168.1.99"})
         assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "user"
         assert result["errors"] == {"base": "cannot_connect"}
 
     @pytest.mark.asyncio
-    async def test_mac_mismatch_is_rejected(self) -> None:
-        """Typing the bedroom's IP for the living room's ST device fails."""
-        flow = _build_flow(mac=OTHER_MAC)
-        rest_patch, session_patch, _cls = _patch_rest(_rest_payload(mac=TV_MAC))
-
-        with rest_patch, session_patch:
-            result = await flow.async_step_tv_network({CONF_HOST: "192.168.1.32"})
-
-        assert result["type"] is FlowResultType.FORM
-        assert result["errors"] == {"base": "wrong_device"}
+    async def test_duplicate_uuid_aborts(self) -> None:
+        flow = _build_flow()
+        flow.hass.config_entries.async_entry_for_domain_unique_id.return_value = (
+            MagicMock()
+        )
+        rest_patch, session_patch, _cls = _patch_rest(_rest_payload())
+        with rest_patch, session_patch, pytest.raises(AbortFlow) as err:
+            await flow.async_step_user({CONF_HOST: "192.168.1.30"})
+        assert err.value.reason == "already_configured"
 
     @pytest.mark.asyncio
-    async def test_unknown_smartthings_mac_does_not_block_setup(self) -> None:
-        flow = _build_flow(mac=None)
+    async def test_tv_already_set_up_under_a_smartthings_id_aborts(self) -> None:
+        """A v3.3-v3.6 entry is keyed on its SmartThings id, not the uuid."""
+        old = MagicMock()
+        old.data = {
+            CONF_HOST: "192.168.1.77",
+            CONF_MAC: TV_MAC,
+            CONF_SMARTTHINGS_DEVICE_ID: ST_DEVICE_ID,
+        }
+        flow = _build_flow(existing=[old])
         rest_patch, session_patch, _cls = _patch_rest(_rest_payload())
+        with rest_patch, session_patch, pytest.raises(AbortFlow) as err:
+            await flow.async_step_user({CONF_HOST: "192.168.1.30"})
+        assert err.value.reason == "already_configured"
 
+
+class TestIpControlStep:
+    @staticmethod
+    async def _at_pairing_step() -> SamsungFrameArtConfigFlow:
+        flow = _build_flow()
+        rest_patch, session_patch, _cls = _patch_rest(_rest_payload())
         with rest_patch, session_patch:
-            result = await flow.async_step_tv_network({CONF_HOST: "192.168.1.30"})
+            await flow.async_step_user({CONF_HOST: "192.168.1.30"})
+        return flow
 
+    @pytest.mark.asyncio
+    async def test_pairing_stores_the_token(self) -> None:
+        flow = await self._at_pairing_step()
+        pairing, client = _patch_pairing(FAKE_TOKEN)
+        with pairing, patch(
+            "samsung_frame_art_v2.config_flow.async_get_clientsession",
+            MagicMock(),
+        ):
+            result = await flow.async_step_ip_control({})
         assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert result["version"] == 2
+        assert result["data"][CONF_IP_CONTROL_TOKEN] == FAKE_TOKEN
+        assert result["data"][CONF_TV_UUID] == TV_UUID
+        client.async_create_access_token.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_skip_creates_the_entry_without_a_token(self) -> None:
+        flow = await self._at_pairing_step()
+        pairing, client = _patch_pairing(FAKE_TOKEN)
+        with pairing:
+            result = await flow.async_step_ip_control({"skip_ip_control": True})
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert CONF_IP_CONTROL_TOKEN not in result["data"]
+        client.async_create_access_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "key"),
+        [
+            (IPControlUnreachable("timeout"), "ip_control_timeout"),
+            (IPControlCommandFailed("denied"), "ip_control_failed"),
+        ],
+    )
+    async def test_failed_pairing_shows_the_form_again(self, error, key) -> None:
+        flow = await self._at_pairing_step()
+        pairing, _client = _patch_pairing(error)
+        with pairing, patch(
+            "samsung_frame_art_v2.config_flow.async_get_clientsession",
+            MagicMock(),
+        ):
+            result = await flow.async_step_ip_control({})
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "ip_control"
+        assert result["errors"] == {"base": key}
 
 
 class TestReconfigure:
@@ -363,7 +338,10 @@ class TestReconfigure:
             flow.hass.config_entries.async_update_entry.call_args.kwargs["unique_id"]
             is UNDEFINED
         )
+        # A v3.3-v3.6 entry keeps its SmartThings device id as its identity
+        # root, and gets no tv_uuid that could re-root it.
         assert data[CONF_SMARTTHINGS_DEVICE_ID] == ST_DEVICE_ID
+        assert CONF_TV_UUID not in data
 
     @pytest.mark.asyncio
     async def test_changed_host_belonging_to_another_tv_is_rejected(self) -> None:
@@ -388,3 +366,75 @@ class TestOptionsFlow:
             SamsungFrameArtConfigFlow.async_get_options_flow(MagicMock())
             is not None
         )
+
+    @pytest.mark.asyncio
+    async def test_init_is_a_menu_with_settings_and_pairing(self) -> None:
+        flow = SamsungFrameArtOptionsFlow()
+        result = await flow.async_step_init()
+        assert result["type"] is FlowResultType.MENU
+        assert result["menu_options"] == ["settings", "pair_ip_control"]
+
+    @pytest.mark.asyncio
+    async def test_settings_keep_the_v36_source_syntax_and_ip_inputs(self) -> None:
+        flow = SamsungFrameArtOptionsFlow()
+        entry = MagicMock(options={})
+        with patch.object(
+            SamsungFrameArtOptionsFlow, "config_entry", entry, create=True
+        ):
+            result = await flow.async_step_settings(
+                {
+                    "update_interval": 30,
+                    "source_list_text": (
+                        "Matrix=HDMI2\nPC=NOOP\n"
+                        "Apple TV=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*5+KEY_ENTER"
+                    ),
+                    "local_power_polling": True,
+                }
+            )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert result["data"]["source_list"] == {
+            "Matrix": "HDMI2",
+            "PC": "NOOP",
+            "Apple TV": "KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*5+KEY_ENTER",
+            "Art Mode": "ART_MODE",
+        }
+
+    @pytest.mark.asyncio
+    async def test_pair_ip_control_writes_the_token_into_entry_data(self) -> None:
+        flow = SamsungFrameArtOptionsFlow()
+        flow.hass = MagicMock()
+        entry = MagicMock(options={})
+        entry.data = {CONF_HOST: "192.168.1.30", CONF_IP_CONTROL_TOKEN: "old"}
+        pairing, _client = _patch_pairing(FAKE_TOKEN)
+        with pairing, patch(
+            "samsung_frame_art_v2.config_flow.async_get_clientsession",
+            MagicMock(),
+        ), patch.object(
+            SamsungFrameArtOptionsFlow, "config_entry", entry, create=True
+        ):
+            form = await flow.async_step_pair_ip_control()
+            result = await flow.async_step_pair_ip_control({})
+        assert form["type"] is FlowResultType.FORM
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "ip_control_paired"
+        data = flow.hass.config_entries.async_update_entry.call_args.kwargs["data"]
+        assert data[CONF_IP_CONTROL_TOKEN] == FAKE_TOKEN
+        assert data[CONF_HOST] == "192.168.1.30"
+
+    @pytest.mark.asyncio
+    async def test_pair_ip_control_failure_keeps_the_old_token(self) -> None:
+        flow = SamsungFrameArtOptionsFlow()
+        flow.hass = MagicMock()
+        entry = MagicMock(options={})
+        entry.data = {CONF_HOST: "192.168.1.30", CONF_IP_CONTROL_TOKEN: "old"}
+        pairing, _client = _patch_pairing(IPControlUnreachable("timeout"))
+        with pairing, patch(
+            "samsung_frame_art_v2.config_flow.async_get_clientsession",
+            MagicMock(),
+        ), patch.object(
+            SamsungFrameArtOptionsFlow, "config_entry", entry, create=True
+        ):
+            result = await flow.async_step_pair_ip_control({})
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"base": "ip_control_timeout"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()

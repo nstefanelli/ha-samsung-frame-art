@@ -9,24 +9,31 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     CONF_HOST,
+    CONF_IP_CONTROL_TOKEN,
     CONF_MAC,
     CONF_SMARTTHINGS_DEVICE_ID,
+    CONF_SMARTTHINGS_ENTRY_ID,
     CONF_TOKEN_FILE,
+    CONF_TV_UUID,
     DOMAIN,
 )
 
 # Keys to redact from diagnostics.
 #
 # The coordinator's sub-component stats dicts carry identifiers of their own
-# (`SmartThingsClient.get_stats()` → device_id, `WebSocketManager.get_stats()`
-# → host), so the redaction set has to cover the shapes those use as well as
-# the config entry's own keys (P#11).
+# (`WebSocketManager.get_stats()` → host), so the redaction set has to cover
+# the shapes those use as well as the config entry's own keys (P#11). Old
+# entries still carry their SmartThings ids (v3.3-v3.6); the IP Control token
+# is a credential (v3.7).
 TO_REDACT = {
     CONF_HOST,
     CONF_MAC,
     CONF_TOKEN_FILE,
     CONF_SMARTTHINGS_DEVICE_ID,
-    "smartthings_entry_id",
+    CONF_SMARTTHINGS_ENTRY_ID,
+    CONF_TV_UUID,
+    CONF_IP_CONTROL_TOKEN,
+    "AccessToken",
     "token",
     "access_token",
     "refresh_token",
@@ -63,8 +70,8 @@ async def async_get_config_entry_diagnostics(
             "is_connected": coordinator.is_connected,
             "port": coordinator.port,
             "art_mode_supported": coordinator.art_mode_supported,
-            "smartthings_enabled": coordinator.smartthings_enabled,
-            "local_only": coordinator.local_only,
+            "ip_control_paired": coordinator.ip_control_paired,
+            "ip_control_ready": coordinator.ip_control_ready,
             "local_power_polling": coordinator.local_power_polling,
         }
 
@@ -107,8 +114,7 @@ async def async_get_config_entry_diagnostics(
             "art_api_backoff_active": coordinator.art_api_backoff_active,
         }
 
-        # Public source list only — the raw SmartThings source map was read
-        # off a private attribute and carried cloud identifiers.
+        # Public source list only.
         diagnostics_data["sources"] = {
             "available_sources": coordinator.source_list,
         }

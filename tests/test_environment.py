@@ -121,8 +121,9 @@ def test_real_debounced_refresh_survives_the_shared_hass_mock() -> None:
                 "real DataUpdateCoordinator did not construct its Debouncer"
             )
 
-            coordinator._st_client.async_is_online = AsyncMock(return_value=False)
-            coordinator._st_client.power_on = AsyncMock(return_value=True)
+            # No IP Control token: power-on is Wake-on-LAN (executor job).
+            coordinator.hass.async_add_executor_job = AsyncMock()
+            coordinator._async_wol_broadcasts = AsyncMock(return_value=[])
 
             # async_power_on() -> WoL fallback -> async_request_refresh()
             # -> the real Debouncer.async_call() -> hass.async_run_hass_job()

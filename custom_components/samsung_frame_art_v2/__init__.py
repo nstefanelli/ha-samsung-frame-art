@@ -1,7 +1,8 @@
 """Samsung Frame TV Art Mode v2 integration for Home Assistant.
 
-This version uses the built-in SmartThings integration for OAuth handling,
-eliminating the need for separate OAuth configuration and automatic token refresh.
+Local-only since v3.7: the TV's REST API for power state, Samsung IP Control
+(port 1516) for power/art/input/volume, the WebSocket (8002) for artwork and
+remote keys, Wake-on-LAN for power-on. SmartThings support was removed.
 """
 from __future__ import annotations
 
@@ -11,12 +12,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
     DOMAIN, CONF_HOST, CONF_NAME, CONF_MAC, CONF_MODEL, CONF_SW_VERSION,
-    CONF_SMARTTHINGS_ENTRY_ID, PLATFORMS,
+    PLATFORMS,
     SERVICE_UPLOAD_IMAGE, SERVICE_SELECT_ARTWORK, SERVICE_DELETE_ARTWORK,
     SERVICE_SET_MATTE, SERVICE_SET_SLIDESHOW, SERVICE_SELECT_SOURCE,
     SERVICE_LAUNCH_APP, SERVICE_SEND_KEY, SERVICE_RANDOM_ARTWORK,
@@ -29,12 +31,10 @@ _LOGGER = logging.getLogger(__name__)
 
 # Config entry version (must match config_flow.py VERSION).
 # 2: identity re-rooted from the TV's IP onto the SmartThings device id (D4).
+#    v3.7 (no SmartThings) needs no migration: the stored device id stays the
+#    identity root of those entries (see `identity_root`), new entries root
+#    on the TV's own REST uuid.
 CONFIG_ENTRY_VERSION = 2
-
-from .core.st_entry import (
-    _get_smartthings_data,
-    _smartthings_setup_in_progress,
-)
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate a config entry to the current version.
@@ -163,73 +163,20 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Samsung Frame Art Mode v2 from a config entry."""
-    st_entry_id = entry.data.get(CONF_SMARTTHINGS_ENTRY_ID)
+    """Set up Samsung Frame Art Mode v2 from a config entry.
 
-    # A SmartThings entry that is mid-setup (e.g. being reloaded) is worth
-    # waiting for. Anything else that leaves us without SmartThings — no
-    # entry at all, a dead OAuth grant, a cloud that keeps failing — runs
-    # local-only (v3.5) instead of leaving the TV unavailable: every local
-    # path already works without the cloud, and the coordinator reloads us
-    # onto SmartThings by itself once an account that owns the TV loads.
-    if _smartthings_setup_in_progress(hass):
-        raise ConfigEntryNotReady("SmartThings integration is still setting up")
+    Entries created before v3.7 may still carry `smartthings_entry_id` (and
+    `smartthings_device_id`, which stays their identity root); the entry id
+    is simply ignored now.
+    """
+    # Repairs issues only SmartThings could raise; nothing clears them now.
+    for issue_id in (
+        f"st_auth_failed_{entry.entry_id}",
+        f"no_power_evidence_{entry.entry_id}",
+    ):
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
 
-    st_data = None
-    actual_st_entry_id = None
-    st_entry_owns_device = False
-    if st_entry_id:
-        # actual_st_entry_id may differ from st_entry_id if SmartThings was
-        # re-configured.
-        st_data, actual_st_entry_id, st_entry_owns_device = _get_smartthings_data(
-            hass, st_entry_id, entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
-        )
-
-    if not st_data:
-        _LOGGER.warning(
-            "SmartThings is not available for %s; running in local-only mode "
-            "(power on via Wake-on-LAN, state from the TV's own REST API)",
-            entry.title,
-        )
-    elif actual_st_entry_id != st_entry_id and st_entry_owns_device:
-        # Heal the stored id (S#2a). Safe here: our update listener is only
-        # registered at the END of this function, so this write cannot
-        # trigger the reload-mid-setup that `_async_discover_mac` guards
-        # against — and without the write-back the fallback has to re-run,
-        # and re-log, on every single restart.
-        _LOGGER.warning(
-            "Healing stale SmartThings entry id %s -> %s",
-            st_entry_id,
-            actual_st_entry_id,
-        )
-        hass.config_entries.async_update_entry(
-            entry,
-            data={**entry.data, CONF_SMARTTHINGS_ENTRY_ID: actual_st_entry_id},
-        )
-    elif actual_st_entry_id != st_entry_id:
-        # C7: this account provably does not contain the TV — its own warning
-        # above says so. Use it for this session, but do NOT write it down:
-        # the stored-entry path would accept it on every future restart, and
-        # the account that does own the TV (typically stuck in reauth at boot)
-        # would never be preferred again. Leaving the stored id stale makes
-        # the search re-run next restart, which is exactly what we want.
-        _LOGGER.warning(
-            "Not persisting SmartThings entry id %s: it does not list device "
-            "%s. Using it for this session only; the search will re-run at "
-            "the next restart.",
-            actual_st_entry_id,
-            entry.data.get(CONF_SMARTTHINGS_DEVICE_ID),
-        )
-
-    if st_data:
-        _LOGGER.debug(
-            "Got SmartThings data from built-in integration (devices: %d)",
-            len(st_data.devices),
-        )
-
-    # Create coordinator with SmartThings data (contains devices dict and client)
-    # Pass actual_st_entry_id so _get_token() looks up the correct (current) entry.
-    coordinator = SamsungFrameCoordinator(hass, entry, st_data, actual_st_entry_id)
+    coordinator = SamsungFrameCoordinator(hass, entry)
 
     # Try to connect but don't fail setup if TV is unavailable
     try:

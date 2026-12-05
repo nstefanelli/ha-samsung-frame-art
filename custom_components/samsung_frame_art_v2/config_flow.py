@@ -14,13 +14,19 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .api.ip_control import (
+    IPControlClient,
+    IPControlError,
+    IPControlUnreachable,
+)
 from .const import (
     DOMAIN, CONF_HOST, CONF_NAME, CONF_MAC, CONF_PORT, CONF_TOKEN_FILE,
-    CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_SMARTTHINGS_DEVICE_ID,
-    CONF_SMARTTHINGS_ENTRY_ID, CONF_MODEL, CONF_SW_VERSION,
+    CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_TV_UUID,
+    CONF_IP_CONTROL_TOKEN, CONF_MODEL, CONF_SW_VERSION,
     CONFIG_FLOW_REST_TIMEOUT, DEFAULT_NAME, DEFAULT_PORT,
     DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST, REST_API_PORT,
     CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
@@ -30,7 +36,7 @@ from .samsungtvws.async_rest import SamsungTVAsyncRest
 
 _LOGGER = logging.getLogger(__name__)
 
-SMARTTHINGS_DOMAIN = "smartthings"
+CONF_SKIP_IP_CONTROL = "skip_ip_control"
 
 # Older Frames (pre-2022) answer on 8001 without token auth; everything since
 # uses the SSL port and hands out a pairing token. The TV tells us which,
@@ -54,11 +60,27 @@ def _normalise_mac(value: Any) -> str | None:
     return mac
 
 
+def _normalise_uuid(value: Any) -> str | None:
+    """`uuid:1234-...` -> `1234-...`; None for anything unusable."""
+    if not isinstance(value, str):
+        return None
+    uuid = value.strip()
+    if uuid.lower().startswith("uuid:"):
+        uuid = uuid[5:]
+    uuid = uuid.strip().lower()
+    return uuid or None
+
+
 def _parse_rest_device_info(info: dict) -> dict[str, Any]:
     """Pull the fields we care about out of `GET http://<ip>:8001/api/v2/`."""
     device = info.get("device") or {}
     firmware = str(device.get("firmwareVersion") or "").strip()
     return {
+        # The TV's own unique id (`duid`, also `device.id` / top-level `id`):
+        # the identity root of entries created since v3.7.
+        "uuid": _normalise_uuid(device.get("duid"))
+        or _normalise_uuid(device.get("id"))
+        or _normalise_uuid(info.get("id")),
         "mac": _normalise_mac(device.get("wifiMac")),
         "name": (device.get("name") or "").strip() or None,
         "model": (device.get("modelName") or "").strip() or None,
@@ -114,8 +136,7 @@ async def _async_validate_host(
     Returns (details, error_key). `known_mac` is whatever MAC we already
     associate with this TV; when both it and the TV's reported `wifiMac` are
     available and they disagree, the user has typed the address of a
-    DIFFERENT Samsung TV — the old flow accepted that silently and bound the
-    bedroom's IP to the living room's SmartThings device.
+    DIFFERENT Samsung TV (reconfigure).
     """
     details = await _async_fetch_device_info(hass, host)
     if details is None:
@@ -134,250 +155,142 @@ async def _async_validate_host(
     return details, None
 
 
-def _get_smartthings_entries(hass: HomeAssistant) -> list[ConfigEntry]:
-    """Get all configured SmartThings integration entries."""
-    return hass.config_entries.async_entries(SMARTTHINGS_DOMAIN)
+async def _async_pair_ip_control(
+    hass: HomeAssistant, host: str
+) -> tuple[str | None, str | None]:
+    """Ask the TV for an IP Control token. Returns (token, error_key).
 
-
-def _extract_st_mac(device: Any) -> str | None:
-    """Best-effort MAC for a SmartThings device.
-
-    SmartThings does not reliably expose one (it depends on the OCF payload
-    the TV published), so this is opportunistic: when it produces a MAC the
-    flow can catch a wrong IP at first setup, and when it does not, the
-    reconfigure path still cross-checks against the stored MAC.
+    User-initiated only: the TV shows an Allow prompt and this waits for it
+    (up to ~75 s). The token is never logged.
     """
-    candidates: list[Any] = []
-    for holder in (getattr(device, "device", None), device):
-        if holder is None:
-            continue
-        if isinstance(holder, dict):
-            candidates.extend(
-                [
-                    holder.get("macAddress"),
-                    holder.get("mac_address"),
-                    (holder.get("ocf") or {}).get("macAddress")
-                    if isinstance(holder.get("ocf"), dict)
-                    else None,
-                ]
-            )
-            continue
-        candidates.extend(
-            [
-                getattr(holder, "mac_address", None),
-                getattr(holder, "macAddress", None),
-            ]
-        )
-        if (ocf := getattr(holder, "ocf", None)) is not None:
-            candidates.extend(
-                [
-                    getattr(ocf, "mac_address", None),
-                    getattr(ocf, "macAddress", None),
-                ]
-            )
-    for candidate in candidates:
-        if (mac := _normalise_mac(candidate)) is not None:
-            return mac
-    return None
+    client = IPControlClient(async_get_clientsession(hass, verify_ssl=False), host)
+    try:
+        return await client.async_create_access_token(), None
+    except IPControlUnreachable as err:
+        _LOGGER.debug("IP Control pairing with %s got no answer: %s", host, err)
+        return None, "ip_control_timeout"
+    except IPControlError as err:
+        _LOGGER.debug("IP Control pairing with %s failed: %s", host, err)
+        return None, "ip_control_failed"
 
 
-def _get_smartthings_tv_devices(hass: HomeAssistant) -> dict[str, dict]:
-    """Get Samsung TV devices from all SmartThings integrations.
-
-    Returns dict mapping device_id to device info including the config entry id.
-    """
-    devices = {}
-    st_entries = _get_smartthings_entries(hass)
-
-    for entry in st_entries:
-        if not hasattr(entry, 'runtime_data') or entry.runtime_data is None:
-            _LOGGER.debug("SmartThings entry %s has no runtime_data", entry.entry_id)
-            continue
-
-        # Access the devices from runtime_data
-        st_data = entry.runtime_data
-        if not hasattr(st_data, 'devices'):
-            _LOGGER.debug("SmartThings entry %s runtime_data has no devices", entry.entry_id)
-            continue
-
-        for device_id, device in st_data.devices.items():
-            # Check if this is a Samsung TV
-            # SmartThings devices have device_type_name or similar attributes
-            device_type = ""
-            device_name = ""
-
-            # Try to get device info - structure may vary
-            if hasattr(device, 'device'):
-                # pysmartthings Device object
-                dev_obj = device.device
-                device_type = getattr(dev_obj, 'device_type_name', '') or getattr(dev_obj, 'type', '')
-                device_name = getattr(dev_obj, 'label', '') or getattr(dev_obj, 'name', 'Unknown TV')
-            elif hasattr(device, 'device_type_name'):
-                device_type = device.device_type_name
-                device_name = getattr(device, 'label', '') or getattr(device, 'name', 'Unknown TV')
-            elif isinstance(device, dict):
-                device_type = device.get('deviceTypeName', '') or device.get('type', '')
-                device_name = device.get('label', '') or device.get('name', 'Unknown TV')
-
-            # Check if it's a TV
-            if device_type and ('TV' in device_type or 'Samsung' in device_type):
-                devices[device_id] = {
-                    "name": device_name,
-                    "device_type": device_type,
-                    "st_entry_id": entry.entry_id,
-                    # None on most accounts; used to catch a mistyped IP.
-                    "mac": _extract_st_mac(device),
-                }
-                _LOGGER.debug("Found TV device: %s (%s)", device_name, device_id)
-
-    return devices
+def _host_schema(defaults: dict[str, Any]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+            vol.Optional(
+                CONF_NAME, default=defaults.get(CONF_NAME, DEFAULT_NAME)
+            ): str,
+            vol.Optional(CONF_MAC, default=defaults.get(CONF_MAC) or ""): str,
+            vol.Optional(CONF_PORT): int,
+        }
+    )
 
 
 class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Samsung Frame Art Mode v2."""
+    """Handle a config flow for Samsung Frame Art Mode v2.
 
-    # 2: identity is the SmartThings device id, not the IP (D4/P#4). Keep in
-    # step with CONFIG_ENTRY_VERSION and async_migrate_entry in __init__.py.
+    v3.7: no SmartThings. The user enters the address, the TV's REST API
+    supplies MAC/model/uuid, then the IP Control pairing step (skippable).
+    The WebSocket pairs itself on its first connection (Allow prompt).
+    """
+
+    # 2: identity is a stable device id, not the IP (D4/P#4). Keep in step
+    # with CONFIG_ENTRY_VERSION and async_migrate_entry in __init__.py.
     VERSION = 2
     MINOR_VERSION = 0
 
     def __init__(self) -> None:
         """Initialize the config flow."""
-        self._st_devices: dict[str, dict] = {}
-        self._selected_device_id: str | None = None
-        self._selected_device_name: str | None = None
-        self._selected_st_entry_id: str | None = None
-        self._selected_device_mac: str | None = None
+        self._data: dict[str, Any] = {}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle the initial step - check for SmartThings integration."""
-        # Check if SmartThings integration is configured
-        st_entries = _get_smartthings_entries(self.hass)
-
-        if not st_entries:
-            return self.async_abort(reason="smartthings_not_configured")
-
-        # Check if any SmartThings entries are loaded with runtime_data
-        loaded_entries = [
-            e for e in st_entries
-            if hasattr(e, 'runtime_data') and e.runtime_data is not None
-        ]
-
-        if not loaded_entries:
-            return self.async_abort(reason="smartthings_not_loaded")
-
-        # Get TV devices from SmartThings
-        self._st_devices = _get_smartthings_tv_devices(self.hass)
-
-        if not self._st_devices:
-            return self.async_abort(reason="no_tv_devices")
-
-        # Filter out already configured devices
-        configured_device_ids = {
-            entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
-            if entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
-        }
-
-        available_devices = {
-            device_id: info
-            for device_id, info in self._st_devices.items()
-            if device_id not in configured_device_ids
-        }
-
-        if not available_devices:
-            return self.async_abort(reason="all_devices_configured")
-
-        self._st_devices = available_devices
-        return await self.async_step_select_device()
-
-    async def async_step_select_device(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Select which SmartThings TV device to use."""
-        if user_input is not None:
-            self._selected_device_id = user_input["device"]
-            device_info = self._st_devices[self._selected_device_id]
-            self._selected_device_name = device_info["name"]
-            self._selected_st_entry_id = device_info["st_entry_id"]
-            self._selected_device_mac = device_info.get("mac")
-
-            # Identity is claimed here, at the point the TV is chosen — not
-            # from the IP the user is about to type (D4). The IP is now
-            # ordinary mutable data.
-            await self.async_set_unique_id(self._selected_device_id)
-            self._abort_if_unique_id_configured()
-
-            return await self.async_step_tv_network()
-
-        # Build device selection options
-        device_options = {
-            device_id: f"{info['name']} ({info['device_type']})"
-            for device_id, info in self._st_devices.items()
-        }
-
-        return self.async_show_form(
-            step_id="select_device",
-            data_schema=vol.Schema({
-                vol.Required("device"): vol.In(device_options),
-            }),
-        )
-
-    async def async_step_tv_network(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Enter TV network details."""
+        """Enter the TV's address; read its identity from its REST API."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
             host = user_input[CONF_HOST].strip()
-            name = user_input.get(CONF_NAME, self._selected_device_name or DEFAULT_NAME)
-            mac = user_input.get(CONF_MAC)
+            name = (user_input.get(CONF_NAME) or "").strip()
             user_port = user_input.get(CONF_PORT)
 
-            details, error = await _async_validate_host(
-                self.hass, host, self._selected_device_mac
-            )
+            details, error = await _async_validate_host(self.hass, host, None)
             if error:
                 errors["base"] = error
-
-            if not errors and details is not None:
-                data = {
-                    CONF_HOST: host,
-                    CONF_NAME: name,
-                    # The TV knows its own MAC; asking the user for it was
-                    # why every entry shipped with mac: null and no
-                    # Wake-on-LAN fallback (P#15).
-                    CONF_MAC: _normalise_mac(mac) or details["mac"],
-                    CONF_PORT: user_port or (
-                        DEFAULT_PORT if details["token_auth"] else LEGACY_PORT
-                    ),
-                    CONF_TOKEN_FILE: token_file_path(
-                        self.hass, self._selected_device_id
-                    ),
-                    CONF_SMARTTHINGS_DEVICE_ID: self._selected_device_id,
-                    CONF_SMARTTHINGS_ENTRY_ID: self._selected_st_entry_id,
-                }
-                if details["model"]:
-                    data[CONF_MODEL] = details["model"]
-                if details["sw_version"]:
-                    data[CONF_SW_VERSION] = details["sw_version"]
-                return self.async_create_entry(title=name, data=data)
+            elif details is not None:
+                mac = _normalise_mac(user_input.get(CONF_MAC)) or details["mac"]
+                uuid = details["uuid"] or mac
+                if not uuid:
+                    errors["base"] = "no_identity"
+                else:
+                    # Identity is claimed from the TV's own uuid, not from
+                    # the IP (D4): the address is ordinary mutable data.
+                    await self.async_set_unique_id(uuid)
+                    self._abort_if_unique_id_configured(
+                        updates={CONF_HOST: host}
+                    )
+                    self._abort_if_same_tv(host, mac)
+                    self._data = {
+                        CONF_HOST: host,
+                        CONF_NAME: name or details["name"] or DEFAULT_NAME,
+                        # The TV knows its own MAC; asking the user for it
+                        # was why entries shipped with mac: null (P#15).
+                        CONF_MAC: mac,
+                        CONF_PORT: user_port or (
+                            DEFAULT_PORT if details["token_auth"] else LEGACY_PORT
+                        ),
+                        CONF_TOKEN_FILE: token_file_path(self.hass, uuid),
+                        CONF_TV_UUID: uuid,
+                    }
+                    if details["model"]:
+                        self._data[CONF_MODEL] = details["model"]
+                    if details["sw_version"]:
+                        self._data[CONF_SW_VERSION] = details["sw_version"]
+                    return await self.async_step_ip_control()
 
         return self.async_show_form(
-            step_id="tv_network",
-            data_schema=vol.Schema({
-                vol.Required(CONF_HOST): str,
-                vol.Optional(CONF_NAME, default=self._selected_device_name or DEFAULT_NAME): str,
-                vol.Optional(CONF_MAC): str,
-                vol.Optional(CONF_PORT): int,
-            }),
+            step_id="user",
+            data_schema=_host_schema(user_input or {}),
             errors=errors,
-            description_placeholders={
-                "device_name": self._selected_device_name or "Unknown",
-            },
+        )
+
+    def _abort_if_same_tv(self, host: str, mac: str | None) -> None:
+        """Entries made before v3.7 are keyed on a SmartThings id, not the
+        TV's uuid, so the unique_id check alone cannot see them."""
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.data.get(CONF_HOST) == host or (
+                mac and _normalise_mac(entry.data.get(CONF_MAC)) == mac
+            ):
+                raise AbortFlow("already_configured")
+
+    async def async_step_ip_control(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pair Samsung IP Control (port 1516), or skip it."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input.get(CONF_SKIP_IP_CONTROL):
+                return self.async_create_entry(
+                    title=self._data[CONF_NAME], data=self._data
+                )
+            token, error = await _async_pair_ip_control(
+                self.hass, self._data[CONF_HOST]
+            )
+            if token:
+                return self.async_create_entry(
+                    title=self._data[CONF_NAME],
+                    data={**self._data, CONF_IP_CONTROL_TOKEN: token},
+                )
+            errors["base"] = error or "ip_control_failed"
+
+        return self.async_show_form(
+            step_id="ip_control",
+            data_schema=vol.Schema(
+                {vol.Optional(CONF_SKIP_IP_CONTROL, default=False): cv.boolean}
+            ),
+            errors=errors,
+            description_placeholders={"name": self._data.get(CONF_NAME, "")},
         )
 
     async def async_step_reconfigure(
@@ -385,10 +298,10 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle reconfiguration of the integration.
 
-        Identity is NOT touched here: the entry keeps its SmartThings device
-        id, the device registry keeps its identifiers, and the entities keep
-        their unique_ids. Changing the address is now a data edit — which is
-        the whole point of D4.
+        Identity is NOT touched here: the entry keeps its identity root
+        (SmartThings device id on v3.3-v3.6 entries, the TV uuid since
+        v3.7), the device registry keeps its identifiers, and the entities
+        keep their unique_ids. Changing the address is a data edit (D4).
         """
         errors: dict[str, str] = {}
         entry = self._get_reconfigure_entry()
@@ -403,8 +316,7 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
             details: dict[str, Any] | None = None
             if host == old_host:
                 # Unchanged address: nothing to verify, and probing here would
-                # wake the TV every time somebody edits the source list
-                # (W#30). The old flow re-probed on every settings save.
+                # wake the TV every time somebody edits the settings (W#30).
                 _LOGGER.debug("Reconfigure kept host %s; skipping probe", host)
             else:
                 details, error = await _async_validate_host(
@@ -420,9 +332,9 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NAME: name,
                     CONF_PORT: user_port or entry.data.get(CONF_PORT, DEFAULT_PORT),
                     # CONF_TOKEN_FILE deliberately absent: it is carried over
-                    # from entry.data untouched. The old flow re-derived it
-                    # from the new host, which orphaned the pairing token and
-                    # forced the user to re-accept the prompt on the TV.
+                    # from entry.data untouched. Re-deriving it from the new
+                    # host orphaned the pairing token. Identity keys
+                    # (smartthings_device_id / tv_uuid) likewise.
                 }
                 if details is not None:
                     data[CONF_MAC] = mac or details["mac"]
@@ -472,19 +384,29 @@ class SamsungFrameArtConfigFlow(ConfigFlow, domain=DOMAIN):
 class SamsungFrameArtOptionsFlow(OptionsFlow):
     """Handle options flow for Samsung Frame Art Mode v2.
 
-    No `__init__`: since HA 2024.11 the base class supplies `config_entry`,
+    A menu (v3.7): the settings form, or (re)pairing IP Control. No
+    `__init__`: since HA 2024.11 the base class supplies `config_entry`,
     and assigning it in a subclass is deprecated (P#32).
     """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the options."""
+        """Options menu."""
+        return self.async_show_menu(
+            step_id="init", menu_options=["settings", "pair_ip_control"]
+        )
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Polling interval, source list and the REST power read."""
         if user_input is not None:
             source_list = self._parse_source_list(user_input.get("source_list_text", ""))
             return self.async_create_entry(
                 title="",
                 data={
+                    **self.config_entry.options,
                     CONF_UPDATE_INTERVAL: user_input.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
                     CONF_SOURCE_LIST: source_list,
                     CONF_LOCAL_POWER_POLLING: user_input.get(
@@ -498,7 +420,7 @@ class SamsungFrameArtOptionsFlow(OptionsFlow):
         source_list_text = "\n".join(f"{name}={key}" for name, key in current_sources.items())
 
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=vol.Schema({
                 vol.Optional(
                     CONF_UPDATE_INTERVAL,
@@ -512,13 +434,31 @@ class SamsungFrameArtOptionsFlow(OptionsFlow):
                     ),
                 ): cv.boolean,
             }),
-            description_placeholders={
-                "smartthings_note": (
-                    "SmartThings is optional. Without it the integration runs "
-                    "local-only: power on via Wake-on-LAN, power state from the "
-                    "TV's own REST API."
-                ),
-            },
+        )
+
+    async def async_step_pair_ip_control(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """(Re)pair IP Control. Replaces any token the TV handed out before."""
+        errors: dict[str, str] = {}
+        entry = self.config_entry
+        if user_input is not None:
+            token, error = await _async_pair_ip_control(
+                self.hass, entry.data[CONF_HOST]
+            )
+            if token:
+                # Updating the entry data reloads it (update listener), which
+                # also drops the "re-pair IP Control" Repairs issue.
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_IP_CONTROL_TOKEN: token}
+                )
+                return self.async_abort(reason="ip_control_paired")
+            errors["base"] = error or "ip_control_failed"
+
+        return self.async_show_form(
+            step_id="pair_ip_control",
+            data_schema=vol.Schema({}),
+            errors=errors,
         )
 
     def _parse_source_list(self, text: str) -> dict[str, str]:

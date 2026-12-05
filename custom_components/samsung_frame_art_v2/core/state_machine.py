@@ -31,9 +31,12 @@ class TVPowerState(Enum):
         OFF: TV is confirmed dark (panel off)
         ON: TV is on, displaying content
         ART_MODE: TV is in art mode (displaying artwork)
-        STANDBY: "off-or-art" — SmartThings reports the switch off, but we
-            have no evidence saying whether the panel is dark or lit with
-            artwork. Neither `is_on` nor `is_off` (v3.3 tri-state, D1/C#14).
+        STANDBY: "off-or-art" — we have no evidence saying whether the
+            panel is dark or lit with artwork. Neither `is_on` nor `is_off`
+            (v3.3 tri-state, D1/C#14). Since v3.7 no evidence source produces
+            it directly (it was SmartThings' ambiguous `switch=off`); it is
+            kept because the entities and the art-mode guards still treat it
+            as "panel unknown".
         UNKNOWN: Initial state before first status update
 
     Transitional states:
@@ -107,22 +110,15 @@ class StateEvent(Enum):
 
     Confirmation events (direct, authoritative observation of the TV):
         CONFIRMED_ON: TV's own REST API confirmed it is on
-        CONFIRMED_OFF: TV's own REST API confirmed it is off
+        CONFIRMED_OFF: TV's own REST API confirmed it is off (standby, or
+            silent for several polls)
 
     WebSocket events:
         WS_ART_MODE_ON: WebSocket reports art mode on
         WS_ART_MODE_OFF: WebSocket reports art mode off
 
-    SmartThings events (D1 evidence classification):
-        ST_SWITCH_ON: switch='on' — TV is on
-        ST_ART_MODE: switch='off' + fresh tvChannelName='art' — panel lit
-            with artwork
-        ST_SWITCH_OFF: switch='off' + fresh power draw < 2W — confirmed dark
-        ST_SWITCH_OFF_AMBIGUOUS: switch='off' with no corroboration — could
-            be dark or art; resolves per current state, never to ON
-
     Polling events:
-        POLL_ON: Polling detected TV is on
+        POLL_ON: Polling detected TV is on (lit, not in art mode)
         POLL_ART_MODE: Polling detected art mode
 
     Timeout events:
@@ -133,6 +129,10 @@ class StateEvent(Enum):
     `CONNECTION_RESTORED`. Connection lifecycle must never move power state
     (v3.2.1 invariant), and `POLL_OFF` duplicated `ST_SWITCH_OFF` while
     inviting exactly the ambiguous-off claim D1 forbids.
+
+    Removed in v3.7.0 with SmartThings support: `ST_SWITCH_ON`,
+    `ST_SWITCH_OFF`, `ST_SWITCH_OFF_AMBIGUOUS`, `ST_ART_MODE` and the one
+    dynamic row they needed.
     """
 
     # Command events
@@ -148,12 +148,6 @@ class StateEvent(Enum):
     # WebSocket events
     WS_ART_MODE_ON = auto()
     WS_ART_MODE_OFF = auto()
-
-    # SmartThings events
-    ST_SWITCH_ON = auto()
-    ST_SWITCH_OFF = auto()
-    ST_SWITCH_OFF_AMBIGUOUS = auto()
-    ST_ART_MODE = auto()
 
     # Polling events
     POLL_ON = auto()
@@ -203,8 +197,8 @@ class TVStateMachine:
         sm.process_event(StateEvent.WS_ART_MODE_OFF)
         # State still POWERING_OFF (event not in transition table)
 
-        # SmartThings confirms power off
-        sm.process_event(StateEvent.ST_SWITCH_OFF)
+        # The TV's REST API confirms power off
+        sm.process_event(StateEvent.CONFIRMED_OFF)
         # State is now OFF
     """
 
@@ -228,10 +222,7 @@ class TVStateMachine:
         self._previous_stable_state = TVPowerState.UNKNOWN
         self._transition_start: float = 0
         # Wall-clock companion to `_transition_start`. The monotonic clock
-        # cannot be compared against SmartThings capability timestamps, and
-        # ordering evidence against the moment a command was issued is what
-        # keeps a pre-command document from resolving the transition it
-        # predates (C2).
+        # cannot be compared against wall-clock observation timestamps (C2).
         self._transition_started_at: float | None = None
         self._on_state_change = on_state_change
         self._history: list[StateHistoryEntry] = []
@@ -360,24 +351,10 @@ class TVStateMachine:
     ) -> TVPowerState | None:
         """Resolve transitions whose target depends on runtime context.
 
-        Only one such row exists: an uncorroborated `switch=off` seen while a
-        power-off is in flight. Where the TV ends up depends on where it
-        started (verified live, D1):
-
-        - from ART_MODE, a SmartThings switch.off takes the panel dark -> OFF
-        - from anything else the Frame usually falls back to art, but we have
-          no evidence either way -> STANDBY ("off-or-art")
-
-        Returns None when no dynamic row applies, so the caller falls through
-        to the static transition table.
+        None exist since v3.7 (the only one was SmartThings' ambiguous
+        `switch=off` during a power-off). Kept as the extension point the
+        static table falls back from.
         """
-        if (
-            self._state is TVPowerState.POWERING_OFF
-            and event is StateEvent.ST_SWITCH_OFF_AMBIGUOUS
-        ):
-            if self._previous_stable_state is TVPowerState.ART_MODE:
-                return TVPowerState.OFF
-            return TVPowerState.STANDBY
         return None
 
     def _check_transition_timeout(self, source: str) -> None:
@@ -486,46 +463,29 @@ class TVStateMachine:
         Events not in this table for a given state are ignored.
         This is the key to preventing false state changes during
         power-off transitions.
-
-        One transition is NOT in this table because its target depends on
-        `previous_stable_state`: `(POWERING_OFF, ST_SWITCH_OFF_AMBIGUOUS)`.
-        See `_resolve_dynamic_transition()`.
         """
         return {
             # === FROM OFF ===
             (TVPowerState.OFF, StateEvent.CMD_POWER_ON): TVPowerState.POWERING_ON,
             (TVPowerState.OFF, StateEvent.CONFIRMED_ON): TVPowerState.ON,
-            (TVPowerState.OFF, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
             (TVPowerState.OFF, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
-            (TVPowerState.OFF, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            (TVPowerState.OFF, StateEvent.ST_SWITCH_OFF_AMBIGUOUS): TVPowerState.OFF,
             (TVPowerState.OFF, StateEvent.POLL_ON): TVPowerState.ON,
             (TVPowerState.OFF, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
             # === FROM ON ===
             (TVPowerState.ON, StateEvent.CMD_POWER_OFF): TVPowerState.POWERING_OFF,
             (TVPowerState.ON, StateEvent.CMD_ENTER_ART_MODE): TVPowerState.ENTERING_ART_MODE,
             (TVPowerState.ON, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.ON, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             (TVPowerState.ON, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
-            (TVPowerState.ON, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            # An uncorroborated switch=off from ON means the Frame dropped to
-            # art OR went dark, per its own power-off-behavior setting (D1).
-            (TVPowerState.ON, StateEvent.ST_SWITCH_OFF_AMBIGUOUS): TVPowerState.STANDBY,
             (TVPowerState.ON, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
             # === FROM ART_MODE ===
             (TVPowerState.ART_MODE, StateEvent.CMD_POWER_OFF): TVPowerState.POWERING_OFF,
             (TVPowerState.ART_MODE, StateEvent.CMD_EXIT_ART_MODE): TVPowerState.EXITING_ART_MODE,
             (TVPowerState.ART_MODE, StateEvent.CMD_POWER_ON): TVPowerState.EXITING_ART_MODE,
             (TVPowerState.ART_MODE, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.ART_MODE, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             # art_mode=off alone is ambiguous: the panel may be on an input,
             # fully off, or in standby. It is only decisive while handling an
             # explicit EXITING_ART_MODE command below.
             (TVPowerState.ART_MODE, StateEvent.POLL_ON): TVPowerState.ON,
-            # An uncorroborated switch=off while already in art mode is the
-            # NORMAL steady-state reading for a Frame in art — hold (D1).
-            (TVPowerState.ART_MODE, StateEvent.ST_SWITCH_OFF_AMBIGUOUS): TVPowerState.ART_MODE,
-            (TVPowerState.ART_MODE, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
             # === FROM STANDBY ("off-or-art", panel unknown) ===
             (TVPowerState.STANDBY, StateEvent.CMD_POWER_ON): TVPowerState.POWERING_ON,
             # Confirmation required: from STANDBY the panel may be lit with
@@ -533,20 +493,13 @@ class TVStateMachine:
             (TVPowerState.STANDBY, StateEvent.CMD_POWER_OFF): TVPowerState.POWERING_OFF,
             (TVPowerState.STANDBY, StateEvent.CONFIRMED_ON): TVPowerState.ON,
             (TVPowerState.STANDBY, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.STANDBY, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
-            (TVPowerState.STANDBY, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
-            (TVPowerState.STANDBY, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            (TVPowerState.STANDBY, StateEvent.ST_SWITCH_OFF_AMBIGUOUS): TVPowerState.STANDBY,
             (TVPowerState.STANDBY, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
             (TVPowerState.STANDBY, StateEvent.POLL_ON): TVPowerState.ON,
             (TVPowerState.STANDBY, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
             # === FROM POWERING_ON ===
             (TVPowerState.POWERING_ON, StateEvent.CONFIRMED_ON): TVPowerState.ON,
             (TVPowerState.POWERING_ON, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.POWERING_ON, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
-            (TVPowerState.POWERING_ON, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             (TVPowerState.POWERING_ON, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
-            (TVPowerState.POWERING_ON, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
             (TVPowerState.POWERING_ON, StateEvent.POLL_ON): TVPowerState.ON,
             (TVPowerState.POWERING_ON, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
             (TVPowerState.POWERING_ON, StateEvent.TRANSITION_TIMEOUT): TVPowerState.UNKNOWN,
@@ -556,47 +509,31 @@ class TVStateMachine:
             # This means they are IGNORED during power-off, solving the false
             # "TV turned on" problem when art mode exits during shutdown
             (TVPowerState.POWERING_OFF, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.POWERING_OFF, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             # Escapes for "the power-off plainly did not take" (C#13). Without
             # these the machine sat in POWERING_OFF for the full timeout while
             # the TV was demonstrably on.
             (TVPowerState.POWERING_OFF, StateEvent.CONFIRMED_ON): TVPowerState.ON,
-            (TVPowerState.POWERING_OFF, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
             (TVPowerState.POWERING_OFF, StateEvent.CMD_POWER_ON): TVPowerState.POWERING_ON,
-            # A Frame powering off usually lands in art. Fresh cloud art
-            # evidence (switch=off + tvChannelName='art') resolves the
-            # transition truthfully; WS art events stay excluded above because
-            # they fire mid-shutdown without corroboration.
-            (TVPowerState.POWERING_OFF, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            # (POWERING_OFF, ST_SWITCH_OFF_AMBIGUOUS) is resolved dynamically
-            # in _resolve_dynamic_transition() — it depends on where we came
-            # from, so it cannot live in this static table.
             (TVPowerState.POWERING_OFF, StateEvent.TRANSITION_TIMEOUT): TVPowerState.UNKNOWN,
             # === FROM ENTERING_ART_MODE ===
             (TVPowerState.ENTERING_ART_MODE, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
-            (TVPowerState.ENTERING_ART_MODE, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            (TVPowerState.ENTERING_ART_MODE, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             (TVPowerState.ENTERING_ART_MODE, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
+            # The TV's REST API reading standby mid-transition: it went dark
+            # (replaces SmartThings' switch=off+<2W rows, v3.7).
+            (TVPowerState.ENTERING_ART_MODE, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
             (TVPowerState.ENTERING_ART_MODE, StateEvent.TRANSITION_TIMEOUT): TVPowerState.ON,
             (TVPowerState.ENTERING_ART_MODE, StateEvent.CMD_POWER_OFF): TVPowerState.POWERING_OFF,
             # === FROM EXITING_ART_MODE ===
             (TVPowerState.EXITING_ART_MODE, StateEvent.WS_ART_MODE_OFF): TVPowerState.ON,
-            (TVPowerState.EXITING_ART_MODE, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
-            (TVPowerState.EXITING_ART_MODE, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             (TVPowerState.EXITING_ART_MODE, StateEvent.POLL_ON): TVPowerState.ON,
             (TVPowerState.EXITING_ART_MODE, StateEvent.CONFIRMED_ON): TVPowerState.ON,
+            (TVPowerState.EXITING_ART_MODE, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
             (TVPowerState.EXITING_ART_MODE, StateEvent.TRANSITION_TIMEOUT): TVPowerState.ART_MODE,
             (TVPowerState.EXITING_ART_MODE, StateEvent.CMD_POWER_OFF): TVPowerState.POWERING_OFF,
             # === FROM UNKNOWN ===
             (TVPowerState.UNKNOWN, StateEvent.CONFIRMED_ON): TVPowerState.ON,
             (TVPowerState.UNKNOWN, StateEvent.CONFIRMED_OFF): TVPowerState.OFF,
-            (TVPowerState.UNKNOWN, StateEvent.ST_SWITCH_ON): TVPowerState.ON,
-            (TVPowerState.UNKNOWN, StateEvent.ST_SWITCH_OFF): TVPowerState.OFF,
             (TVPowerState.UNKNOWN, StateEvent.WS_ART_MODE_ON): TVPowerState.ART_MODE,
-            (TVPowerState.UNKNOWN, StateEvent.ST_ART_MODE): TVPowerState.ART_MODE,
-            # No prior state to lean on: "switch=off, panel unknown" is
-            # exactly what STANDBY now means (D1).
-            (TVPowerState.UNKNOWN, StateEvent.ST_SWITCH_OFF_AMBIGUOUS): TVPowerState.STANDBY,
             (TVPowerState.UNKNOWN, StateEvent.POLL_ON): TVPowerState.ON,
             (TVPowerState.UNKNOWN, StateEvent.POLL_ART_MODE): TVPowerState.ART_MODE,
             (TVPowerState.UNKNOWN, StateEvent.CMD_POWER_ON): TVPowerState.POWERING_ON,

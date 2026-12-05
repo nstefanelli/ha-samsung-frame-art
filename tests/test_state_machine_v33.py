@@ -1,10 +1,9 @@
 """v3.3.0 state-machine tests — tri-state power truth + lifecycle fixes.
 
-Covers Task 1 of the v3.3 fix plan:
-- D1 evidence-classification transition rows (`ST_SWITCH_ON`, `ST_ART_MODE`,
-  `ST_SWITCH_OFF`, NEW `ST_SWITCH_OFF_AMBIGUOUS`).
-- `TVPowerState.STANDBY` repurposed as a reachable, non-transitional
-  "off-or-art, panel unknown" state (C#2, C#14).
+Covers Task 1 of the v3.3 fix plan (the SmartThings evidence rows went away
+with SmartThings support in v3.7; `TestSmartThingsEventsRemoved` pins that):
+- `TVPowerState.STANDBY` as a non-transitional "off-or-art, panel unknown"
+  state (C#2, C#14).
 - POWERING_OFF "command didn't work" escapes (C#13).
 - `CONFIRMED_ON`/`CONFIRMED_OFF` resolution of both power transitions (C#14).
 - `force_state()` lifecycle fixes (C#16).
@@ -54,136 +53,42 @@ class TestStandbyIsReachableAndStable:
         assert TVPowerState.STANDBY.is_off is False
         assert TVPowerState.STANDBY.is_art_mode is False
 
-    def test_standby_is_a_transition_target(self) -> None:
-        sm = machine(TVPowerState.ON)
-        sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
-        assert sm.state is TVPowerState.STANDBY
-
     def test_standby_is_reported_not_masked(self) -> None:
-        sm = machine(TVPowerState.ON)
-        sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
+        sm = machine(TVPowerState.STANDBY)
         assert sm.reported_state is TVPowerState.STANDBY
 
-
-class TestAmbiguousSwitchOff:
-    """D1: `switch=off` with no corroborating evidence is AMBIGUOUS."""
-
-    @pytest.mark.parametrize(
-        ("origin", "expected"),
-        [
-            (TVPowerState.ART_MODE, TVPowerState.ART_MODE),
-            (TVPowerState.ON, TVPowerState.STANDBY),
-            (TVPowerState.OFF, TVPowerState.OFF),
-            (TVPowerState.STANDBY, TVPowerState.STANDBY),
-            (TVPowerState.UNKNOWN, TVPowerState.STANDBY),
-        ],
-    )
-    def test_stable_state_rows(
-        self, origin: TVPowerState, expected: TVPowerState
-    ) -> None:
-        sm = machine(origin)
-        sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
-        assert sm.state is expected
-
-    def test_powering_on_ignores_ambiguous_off(self) -> None:
-        """A stale `switch=off` during power-on must not abort the transition."""
-        sm = machine(TVPowerState.OFF)
-        sm.process_event(StateEvent.CMD_POWER_ON)
-        assert sm.state is TVPowerState.POWERING_ON
-
-        changed = sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
-
-        assert changed is False
-        assert sm.state is TVPowerState.POWERING_ON
-
-    def test_powering_off_from_art_resolves_to_off(self) -> None:
-        """Verified live: SmartThings switch.off from art mode goes dark."""
-        sm = powering_off_from(TVPowerState.ART_MODE)
-        sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
+    def test_standby_resolves_on_confirmed_evidence(self) -> None:
+        sm = machine(TVPowerState.STANDBY)
+        sm.process_event(StateEvent.CONFIRMED_OFF)
         assert sm.state is TVPowerState.OFF
 
-    def test_powering_off_from_on_resolves_to_standby(self) -> None:
-        """From ON the Frame usually drops to art — but we cannot know."""
-        sm = powering_off_from(TVPowerState.ON)
-        sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
-        assert sm.state is TVPowerState.STANDBY
 
-    def test_powering_off_resolver_runs_before_table_lookup(self) -> None:
-        """The dynamic row must not be shadowed by a static one."""
-        sm = TVStateMachine()
-        assert (
-            TVPowerState.POWERING_OFF,
-            StateEvent.ST_SWITCH_OFF_AMBIGUOUS,
-        ) not in sm._transitions
-
-    def test_ambiguous_never_claims_on(self) -> None:
-        """Ambiguity may never manufacture an OFF -> ON edge (v3.2.1 invariant)."""
-        for origin in (
-            TVPowerState.OFF,
-            TVPowerState.ON,
-            TVPowerState.ART_MODE,
-            TVPowerState.STANDBY,
-            TVPowerState.UNKNOWN,
-            TVPowerState.POWERING_ON,
-            TVPowerState.POWERING_OFF,
-        ):
-            sm = machine(origin)
-            sm.process_event(StateEvent.ST_SWITCH_OFF_AMBIGUOUS)
-            assert sm.state is not TVPowerState.ON
-
-
-class TestArtModeEvidenceTargets:
-    """D1 dispatches `ST_ART_MODE` for `switch=off` + fresh `tvChannelName=='art'`."""
+class TestArtTransitionsResolveDark:
+    """v3.7: the TV's REST standby ends an art transition (was ST <2W)."""
 
     @pytest.mark.parametrize(
-        "origin",
-        [
-            TVPowerState.OFF,
-            TVPowerState.ON,
-            TVPowerState.STANDBY,
-            TVPowerState.UNKNOWN,
-            TVPowerState.POWERING_ON,
-            TVPowerState.POWERING_OFF,
-            TVPowerState.ENTERING_ART_MODE,
-        ],
+        "command",
+        [StateEvent.CMD_ENTER_ART_MODE, StateEvent.CMD_EXIT_ART_MODE],
     )
-    def test_st_art_mode_resolves_to_art_mode(self, origin: TVPowerState) -> None:
+    def test_confirmed_off_mid_art_transition(self, command) -> None:
+        origin = (
+            TVPowerState.ON
+            if command is StateEvent.CMD_ENTER_ART_MODE
+            else TVPowerState.ART_MODE
+        )
         sm = machine(origin)
-        sm.process_event(StateEvent.ST_ART_MODE)
-        assert sm.state is TVPowerState.ART_MODE
-
-    def test_st_art_mode_holds_art_mode(self) -> None:
-        sm = machine(TVPowerState.ART_MODE)
-        sm.process_event(StateEvent.ST_ART_MODE)
-        assert sm.state is TVPowerState.ART_MODE
-
-
-class TestConfirmedDark:
-    """D1: `switch=off` + fresh power draw < 2W is a confirmed dark panel."""
-
-    @pytest.mark.parametrize(
-        "origin",
-        [
-            TVPowerState.ON,
-            TVPowerState.ART_MODE,
-            TVPowerState.STANDBY,
-            TVPowerState.UNKNOWN,
-            TVPowerState.POWERING_OFF,
-            TVPowerState.POWERING_ON,
-        ],
-    )
-    def test_st_switch_off_resolves_to_off(self, origin: TVPowerState) -> None:
-        sm = machine(origin)
-        sm.process_event(StateEvent.ST_SWITCH_OFF)
+        sm.process_event(command)
+        assert sm.state.is_transitional
+        sm.process_event(StateEvent.CONFIRMED_OFF)
         assert sm.state is TVPowerState.OFF
 
 
 class TestPoweringOffEscapes:
     """C#13 — a power-off command that plainly did not take must be escapable."""
 
-    def test_switch_on_during_powering_off_returns_to_on(self) -> None:
+    def test_rest_on_during_powering_off_returns_to_on(self) -> None:
         sm = powering_off_from(TVPowerState.ON)
-        sm.process_event(StateEvent.ST_SWITCH_ON)
+        sm.process_event(StateEvent.CONFIRMED_ON)
         assert sm.state is TVPowerState.ON
 
     def test_power_on_command_during_powering_off(self) -> None:
@@ -229,6 +134,11 @@ class TestDeadEventsRemoved:
             "CONNECTION_RESTORED",
             "POLL_OFF",
             "CONFIRMED_ART_MODE",
+            # v3.7: SmartThings support removed.
+            "ST_SWITCH_ON",
+            "ST_SWITCH_OFF",
+            "ST_SWITCH_OFF_AMBIGUOUS",
+            "ST_ART_MODE",
         ],
     )
     def test_member_deleted(self, name: str) -> None:
@@ -246,8 +156,8 @@ class TestDeadEventsRemoved:
             "CMD_EXIT_ART_MODE",
             "CONFIRMED_ON",
             "CONFIRMED_OFF",
-            "ST_ART_MODE",
-            "ST_SWITCH_OFF_AMBIGUOUS",
+            "POLL_ON",
+            "POLL_ART_MODE",
         ):
             assert hasattr(StateEvent, name)
 

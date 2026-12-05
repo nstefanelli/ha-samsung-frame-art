@@ -1,77 +1,33 @@
 # Samsung Frame Art Mode v2
 
-A Home Assistant custom integration for Samsung Frame TVs that provides comprehensive control over Art Mode, artwork management, and TV functions. This v2 version uses the built-in SmartThings integration for OAuth handling, eliminating token expiration issues.
+A Home Assistant custom integration for Samsung Frame TVs that provides
+comprehensive control over Art Mode, artwork management, inputs, volume and
+power — **entirely on your local network** (since v3.7.0; SmartThings is no
+longer used or needed).
 
-## What's New in v2
+## How it talks to the TV
 
-- **No More OAuth Setup** - Uses the built-in SmartThings integration instead of custom OAuth
-- **No Token Expiration** - No more 24-hour PAT token expiration or OAuth refresh issues
-- **Simpler Setup** - Just configure SmartThings integration first, then add this integration
-- **Reliable Source Switching** - Direct SmartThings API calls with proper source name display
+| Channel | What for |
+|---|---|
+| TV REST API (port 8001) | Is the TV on? (read once per update) |
+| **IP Control** (port 1516, paired once) | Power on/off, art mode on/off, input switching and the current input, volume and mute |
+| WebSocket (port 8002, paired once) | Artwork, matte, brightness, slideshow, remote keys |
+| Wake-on-LAN | Power on from deep sleep |
+
+IP Control is optional but strongly recommended: without it, inputs can only
+be switched with remote-key sequences and the current input cannot be read.
 
 ## Prerequisites
 
-1. **Samsung Frame TV** (2019 or newer recommended)
-2. **Built-in SmartThings Integration** - Must be configured in Home Assistant first
-3. TV must be linked to your Samsung account in the SmartThings app
-4. TV and Home Assistant on the same network
-5. Enable "IP Remote" on the TV:
-   - Settings > General > Network > Expert Settings > IP Remote = On
-
-## Local-only mode (no SmartThings)
-
-If the SmartThings integration is missing, needs reauthentication, or keeps
-failing, a TV that was already set up keeps working locally instead of going
-unavailable:
-
-- **Power on**: Wake-on-LAN, also sent to the broadcast address of Home
-  Assistant's own subnet that contains the TV, so a TV whose network stack is
-  fully asleep still receives it. Home Assistant needs an interface on the
-  TV's subnet for that (a second NIC or VLAN interface is enough).
-- **Power off**: KEY_POWER held until the TV itself reports standby, then
-  the session is dropped without a key release (a release that reaches a TV
-  already in standby turns it back on). Works from the TV input and from art
-  mode.
-- **Power state**: the TV's own REST API (`PowerState` on port 8001), read once
-  per update. A Frame that is fully off does not answer at all; two silent
-  updates in a row count as off.
-- **Art mode, artwork, sources, keys**: unchanged, over the local WebSocket.
-
-The REST read can be turned off under the integration's options ("Read power
-state from the TV when SmartThings is unavailable") if a TV ever wakes up by
-itself; state then only updates when you send a command. As soon as a
-SmartThings account that lists the TV is loaded again, the integration
-reloads itself back onto SmartThings.
-
-Samsung TVs only accept the local remote-control WebSocket from clients on
-their own subnet. If Home Assistant reaches the TV through a router, the TV
-answers every connection with `ms.channel.timeOut` and never shows the
-"Allow" prompt.
-
-Adding a *new* TV still requires SmartThings during setup.
-
-### Switching inputs without SmartThings
-
-Recent Frames ignore the discrete `KEY_HDMI1`-`KEY_HDMI4` keys, so input
-switching drives the TV's source bar instead. In the integration's options,
-each source line is `Name=VALUE`, where VALUE is a single key, a key
-sequence, or `NOOP`:
-
-```
-Apple TV=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*5+KEY_ENTER
-Matrix=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER
-PC=NOOP
-```
-
-`+` joins keys (sent 0.5 s apart), `KEY_X*N` repeats a key, and a bare number
-pauses that many milliseconds. Anchor at the left end of the bar with plenty
-of `KEY_LEFT`s so the sequence works whatever input the TV is on — note that
-the bar's leftmost stop is the `<` arrow, one before SmartThings. Count the
-items once with the TV in front of you; the sequence breaks if the bar's order
-changes (a device added or removed before the target). `NOOP` accepts a source
-the TV never has to leave, e.g. the single input an HDMI matrix feeds. Without
-SmartThings the TV cannot report its input, so the current source is the last
-one Home Assistant selected.
+1. **Samsung Frame TV** (2019 or newer recommended; IP Control verified on
+   a 2022 LS03B).
+2. Enable **IP Remote** on the TV: Settings > General > Network > Expert
+   Settings > IP Remote = On.
+3. A fixed IP address for the TV (DHCP reservation).
+4. Home Assistant **on the TV's subnet** (a second NIC or VLAN interface is
+   enough). The TV refuses the remote-control WebSocket from other subnets
+   (`ms.channel.timeOut`, no Allow prompt), and Wake-on-LAN must be
+   broadcast on the TV's own network. IP Control itself works across VLANs.
 
 ## Installation
 
@@ -90,33 +46,94 @@ one Home Assistant selected.
    Assistant `config/custom_components/` directory
 3. Restart Home Assistant
 
-## Configuration
+## Setup
 
-### Step 1: Configure SmartThings Integration
+Turn the TV **on and out of art mode** before you start — both pairing
+prompts only appear on a TV that is showing a normal input.
 
-If not already done:
+1. Settings > Devices & Services > Add Integration > **Samsung Frame Art
+   Mode v2**.
+2. Enter the TV's IP address (and optionally a name). Home Assistant reads
+   the MAC address (for Wake-on-LAN), model and the TV's unique id from the
+   TV itself.
+3. **Pair IP Control**: press Submit and select **Allow** on the TV within a
+   minute. (Tick *Skip for now* to set up without it; pair later under
+   Configure > Pair IP Control.)
+4. **Pair the WebSocket**: the first time Home Assistant connects, the TV
+   shows a second "Allow HomeAssistant" prompt — accept it too. The token is
+   saved under `/config/.samsung_frame_v2_<id>_token`.
 
-1. Go to Settings > Devices & Services > Add Integration
-2. Search for "SmartThings"
-3. Follow the OAuth flow to link your Samsung account
-4. Ensure your Frame TV appears in the SmartThings devices
+That is two prompts in total. A TV keeps **only one IP Control pairing**:
+pairing IP Control from anything else (another Home Assistant, a script)
+disconnects this one. If that happens Home Assistant raises a Repairs issue;
+re-pair under Configure > Pair IP Control (TV on, not in art mode).
 
-### Step 2: Add Samsung Frame Art Mode v2
+### Upgrading from v3.6 or earlier (SmartThings)
 
-1. Go to Settings > Devices & Services > Add Integration
-2. Search for "Samsung Frame Art Mode v2"
-3. Select your SmartThings integration from the dropdown
-4. Select your Frame TV from the device list
-5. Enter the TV's IP address and optional MAC address (for Wake-on-LAN)
-6. **First Connection**: The TV will show an "Allow" popup - approve it with your remote
+Existing entries keep working with the same entities, entity ids and
+device — nothing to reconfigure. To get IP Control (input switching,
+reliable power off, volume), open the integration's **Configure > Pair IP
+Control** once. The SmartThings integration is no longer needed by this
+integration.
+
+## Power
+
+- **Power on**: from art mode, leaves art mode. Otherwise IP Control power-on
+  (when the TV's network is still awake) plus Wake-on-LAN, which is what
+  reaches a TV in deep sleep. Wake-on-LAN wakes the TV to its last input.
+- **Power off**: IP Control power-off (standby in under 2 s). Without IP
+  Control: KEY_POWER held until the TV reports standby.
+- **Power state**: the TV's REST API, read once per update. A Frame that is
+  fully off does not answer at all; two silent updates in a row count as
+  off. The read can be turned off under Configure > Settings ("Read power
+  state from the TV") if a TV ever wakes up by itself; state then only
+  updates when you send a command.
+
+## Sources
+
+Configure > Settings has the source list, one `Name=VALUE` per line. VALUE
+is one of:
+
+| VALUE | Meaning |
+|---|---|
+| `ART_MODE` | Art mode (always present as "Art Mode") |
+| `HDMI1`-`HDMI4`, `TV` | Switch input over IP Control (needs IP Control pairing). Leaves art mode first if needed. |
+| `NOOP` | Accept the source without sending anything (an input the TV never leaves) |
+| `KEY_…` or a `+` key sequence | Remote keys over the WebSocket (v3.6 syntax) |
+
+The default list for new entries is `Art Mode=ART_MODE`, `TV=TV`,
+`HDMI 1=HDMI1` … `HDMI 4=HDMI4`. Example:
+
+```
+Art Mode=ART_MODE
+Apple TV=HDMI1
+Matrix=HDMI2
+PC=NOOP
+Game=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*5+KEY_ENTER
+```
+
+With IP Control paired, the current source is **read from the TV** on every
+update while it is on and mapped back to a name in this list (`HDMI2` →
+"Matrix"); an input no line maps is shown raw (`HDMI3`). In art mode it is
+"Art Mode". Without IP Control the current source is the last one Home
+Assistant selected.
+
+Key sequences (the fallback without IP Control — recent Frames ignore the
+discrete `KEY_HDMI1`-`KEY_HDMI4` keys): `+` joins keys (sent 0.5 s apart),
+`KEY_X*N` repeats a key, and a bare number pauses that many milliseconds.
+Anchor at the left end of the source bar with plenty of `KEY_LEFT`s so the
+sequence works whatever input the TV is on — the bar's leftmost stop is the
+`<` arrow. The sequence breaks if the bar's order changes. A malformed value
+fails the service call before anything is sent. An `HDMIx` value without IP
+Control fails with an error asking you to pair it.
 
 ## Features
 
 - **Art Mode Control**: Toggle Art Mode on/off via switch entity
 - **Artwork Management**: Browse, select, upload, and delete artwork
 - **Slideshow Control**: Configure automatic artwork rotation
-- **Source Selection**: Switch between Art Mode, HDMI inputs, and streaming apps
-- **Power Control**: Turn TV on/off with Wake-on-LAN and SmartThings support
+- **Source Selection**: Switch between Art Mode and HDMI inputs (IP Control), or any input via key sequences; launch streaming apps
+- **Power Control**: Turn TV on/off with IP Control and Wake-on-LAN
 - **Device Triggers**: Automation triggers for art mode changes, artwork changes, and power events
 - **Real-time Updates**: WebSocket connection for instant state changes
 - **Honest power semantics (v3.3.0)**: `media_player` reports `idle` for
@@ -237,66 +254,18 @@ This happens when the token file is not saved or is in a different location:
 2. Click "Allow" on the TV when prompted
 3. The token is saved to `/config/.samsung_frame_v2_{ip}_token`
 
-### SmartThings Sources Not Showing
+### "Re-pair IP Control" Repairs issue
 
-Check the logs for SmartThings API responses:
-1. Enable debug logging for `custom_components.samsung_frame_art_v2`
-2. Look for "SmartThings sources from map" log entries
-3. Verify your TV is linked in the SmartThings app
+The TV rejected Home Assistant's IP Control token — usually because
+something else paired with IP Control since (a TV keeps only one pairing).
+Turn the TV on, leave art mode, and use Configure > Pair IP Control.
 
-### SmartThings Integration Not Found
+### IP Control pairing times out
 
-1. Ensure the SmartThings integration is configured and loaded
-2. Check that your TV appears in SmartThings devices
-3. Try restarting Home Assistant
+Make sure IP Remote is on, the TV is on and **not in art mode** (the prompt
+does not appear in art mode), and select Allow within a minute.
 
-### Art Mode Not Working
+### Selecting HDMI fails with "nothing connected"
 
-1. Ensure you have a Frame TV model (not a regular Samsung TV)
-2. Check the Connection Status sensor for connection issues
-3. Review Home Assistant logs for error messages
-
-### Power Control Not Working
-
-1. SmartThings integration must be properly configured
-2. Check that your TV is online in the SmartThings app
-3. The integration uses SmartThings for true power control; Art Mode is exposed as a source, not as an "off" state
-
-## Comparison with v1
-
-| Feature | v1 | v2 |
-|---------|----|----|
-| OAuth Setup | Manual (Client ID/Secret) | Uses built-in SmartThings |
-| Token Expiration | 24-hour PAT or OAuth refresh | Handled by SmartThings integration |
-| SmartThings Dependency | Optional | Required |
-| Setup Complexity | Complex | Simple |
-| Source Names | Raw IDs (HDMI1) | Custom names (Apple TV) |
-| API Calls | pysmartthings library | Direct HTTP + fallback |
-
-## Dependencies
-
-- **SmartThings Integration** - Built-in Home Assistant integration (required)
-- **Vendored samsungtvws library** - Included for WebSocket communication
-
-## Changelog
-
-See [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
-
-## Credits
-
-- Based on the original Samsung Frame Art Mode integration
-- Art Mode API implementation from samsungtvws library (NickWaterton fork)
-- SmartThings API approach inspired by ha-samsungtv-smart
-
-## License
-
-The integration code under `custom_components/samsung_frame_art_v2/`
-(excluding `samsungtvws/`) is licensed under the MIT License — see
-[`LICENSE`](LICENSE).
-
-The vendored `custom_components/samsung_frame_art_v2/samsungtvws/` library
-is licensed under LGPL-3.0 and has been locally modified — see
-[`custom_components/samsung_frame_art_v2/samsungtvws/LICENSE`](custom_components/samsung_frame_art_v2/samsungtvws/LICENSE)
-for the full license text and
-[`custom_components/samsung_frame_art_v2/samsungtvws/NOTICE`](custom_components/samsung_frame_art_v2/samsungtvws/NOTICE)
-for upstream attribution and the modification statement.
+The TV refuses to switch to a port with nothing connected (or a device that
+is off). Check the cable / device, or the `HDMIx` number in the source list.

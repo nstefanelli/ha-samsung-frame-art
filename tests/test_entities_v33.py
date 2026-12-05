@@ -76,12 +76,8 @@ def _build_coordinator(
 ) -> SamsungFrameCoordinator:
     coordinator = SamsungFrameCoordinator(
         hass or _build_hass(),
-        entry or _build_entry(),
-        st_data=object(),
-        st_entry_id="st-entry-1",
+        entry or _build_entry()
     )
-    coordinator._st_client = MagicMock()
-    coordinator._st_client.async_is_online = AsyncMock(return_value=True)
     coordinator._async_discover_mac = AsyncMock()
     coordinator._art_api = None
     coordinator._ws_manager = MagicMock()
@@ -304,7 +300,12 @@ def _bases():
 
 
 class TestAvailabilityMatrix:
-    """P#2/P#7/D3 — local WS loss must not hide cloud-backed entities."""
+    """P#2/P#7/D3 — local WS loss must not hide power-backed entities.
+
+    Since v3.7 there is no SmartThings to keep entities available on its
+    own: plain entities follow the coordinator's last update, which a silent
+    REST read does not fail (it serves the last state, v3.5.2).
+    """
 
     def _entities(self, coordinator):
         plain_cls, art_cls = _bases()
@@ -313,19 +314,8 @@ class TestAvailabilityMatrix:
             coordinator, entry, "art"
         )
 
-    def test_cloud_ok_ws_down(self) -> None:
-        coordinator = _build_coordinator()
-        coordinator._st_enabled = True
-        coordinator.last_update_success = False
-        coordinator._ws_manager.is_connected = False
-        plain, art = self._entities(coordinator)
-
-        assert plain.available is True
-        assert art.available is False
-
     def test_cloud_down_ws_down(self) -> None:
         coordinator = _build_coordinator()
-        coordinator._st_enabled = False
         coordinator.last_update_success = False
         coordinator._ws_manager.is_connected = False
         plain, art = self._entities(coordinator)
@@ -335,7 +325,6 @@ class TestAvailabilityMatrix:
 
     def test_cloud_down_ws_up(self) -> None:
         coordinator = _build_coordinator()
-        coordinator._st_enabled = False
         coordinator.last_update_success = True
         coordinator._ws_manager.is_connected = True
         plain, art = self._entities(coordinator)
@@ -344,20 +333,10 @@ class TestAvailabilityMatrix:
         assert art.available is True
 
     def test_media_player_stays_available_without_local_session(self) -> None:
-        """P#2: an unavailable entity is silently skipped by service calls.
-
-        Note what this pins, since it is stronger than it looks (C6): with
-        SmartThings configured, `smartthings_enabled` is a constructor-time
-        constant that nothing ever mutates, so the first operand of
-        `FrameTVEntity.available` is permanently True and the entity can
-        never go unavailable — not for a failed poll, and not for a sustained
-        cloud outage either. That is deliberate, and the CHANGELOG entry that
-        promised an unavailable-after-3-failures behaviour was amended to
-        match the code rather than the code being changed to match it.
-        """
+        """P#2: an unavailable entity is silently skipped by service calls."""
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
-        coordinator.last_update_success = False
+        coordinator.last_update_success = True
+        coordinator._ws_manager.is_connected = False
         player = _player(coordinator)
 
         assert player.available is True
@@ -366,8 +345,7 @@ class TestAvailabilityMatrix:
         from samsung_frame_art_v2.select import FrameTVSourceSelect
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
-        coordinator.last_update_success = False
+        coordinator.last_update_success = True
         _force(coordinator, TVPowerState.OFF)
 
         assert FrameTVSourceSelect(coordinator, coordinator.entry).available is True
@@ -377,7 +355,6 @@ class TestAvailabilityMatrix:
         from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         coordinator._art_mode_supported = True
         coordinator._ws_manager.is_connected = False
         _force(coordinator, TVPowerState.ART_MODE)
@@ -812,7 +789,6 @@ class TestVolume:
     @pytest.mark.asyncio
     async def test_volume_step_fallback_is_capped(self) -> None:
         coordinator = _build_coordinator()
-        coordinator._st_enabled = False
         coordinator._volume_level = 0
         coordinator.async_send_key = AsyncMock()
         player = _player(coordinator)
@@ -870,7 +846,6 @@ class TestSelectGuards:
         from samsung_frame_art_v2.select import FrameTVSourceSelect
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         coordinator._st_input_source = "HDMI9"
         select = FrameTVSourceSelect(coordinator, coordinator.entry)
 
@@ -998,7 +973,6 @@ class TestNumberMetadata:
         from samsung_frame_art_v2.number import FrameTVBrightnessNumber
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         coordinator._ws_manager.is_connected = True
         coordinator._art_brightness = None
         number = FrameTVBrightnessNumber(coordinator, coordinator.entry)
@@ -1213,7 +1187,6 @@ class TestArtModeSwitchColdStart:
         from samsung_frame_art_v2.switch import FrameTVArtModeSwitch
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         # Cold start: nothing has ever connected this runtime.
         assert coordinator.art_mode_supported is False
         _force(coordinator, TVPowerState.ART_MODE)
@@ -1231,7 +1204,6 @@ class TestArtModeSwitchColdStart:
         from samsung_frame_art_v2.binary_sensor import FrameTVMotionSensor
 
         coordinator = _build_coordinator()
-        coordinator._st_enabled = True
         _force(coordinator, TVPowerState.ART_MODE)
         sensor = FrameTVMotionSensor(coordinator, coordinator.entry)
 

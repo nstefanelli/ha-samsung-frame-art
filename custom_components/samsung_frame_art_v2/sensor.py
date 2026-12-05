@@ -170,7 +170,7 @@ class FrameTVCurrentSourceSensor(FrameTVEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         """Return where the source reading comes from."""
-        return {"smartthings_enabled": self.coordinator.smartthings_enabled}
+        return {"ip_control_paired": self.coordinator.ip_control_paired}
 
 
 class FrameTVAmbientLightSensor(FrameTVArtEntity, SensorEntity):

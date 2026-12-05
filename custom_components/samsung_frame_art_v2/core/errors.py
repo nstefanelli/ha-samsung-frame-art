@@ -37,15 +37,3 @@ class AuthenticationError(FrameTVError):
 
     pass
 
-
-class SmartThingsError(FrameTVError):
-    """Error communicating with SmartThings API."""
-
-    def __init__(
-        self,
-        message: str,
-        status_code: int | None = None,
-        details: dict | None = None,
-    ):
-        super().__init__(message, details)
-        self.status_code = status_code

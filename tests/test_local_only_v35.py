@@ -1,17 +1,13 @@
-"""v3.5 local-only mode: running without SmartThings.
+"""v3.5 local-only mode — the only mode since v3.7 (SmartThings removed).
 
-Covers the setup fallback, the REST PowerState evidence source, the held
-KEY_POWER power-off, subnet-broadcast Wake-on-LAN, and the reload back onto
-SmartThings once an account that owns the TV loads again.
+Covers setup, the REST PowerState evidence source, the held KEY_POWER
+power-off, subnet-broadcast Wake-on-LAN and the v3.6 source key sequences.
 """
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-from homeassistant.config_entries import ConfigEntryState
-from homeassistant.exceptions import ConfigEntryNotReady
 
 from samsung_frame_art_v2.const import (
     POWER_SOURCE_CACHED,
@@ -29,8 +25,7 @@ def _local_coordinator(*, polling: bool = True) -> SamsungFrameCoordinator:
     entry = build_entry()
     entry.options = {"local_power_polling": polling}
     coordinator = SamsungFrameCoordinator(
-        build_hass(), entry, st_data=None, st_entry_id=None
-    )
+        build_hass(), entry)
     coordinator._async_discover_mac = AsyncMock()
     coordinator._art_api = None
     ws = MagicMock()
@@ -54,18 +49,20 @@ def _force(coordinator, state: TVPowerState) -> None:
 
 
 class TestModeSelection:
-    def test_no_smartthings_data_is_local_only(self) -> None:
+    def test_unpaired_coordinator_polls_rest_and_has_no_ip_control(self) -> None:
         coordinator = _local_coordinator()
-        assert coordinator.local_only is True
-        assert coordinator.smartthings_enabled is False
         assert coordinator.local_power_polling is True
-        assert coordinator._st_client is None
+        assert coordinator.ip_control_paired is False
+        assert coordinator.ip_control_ready is False
+        assert not hasattr(coordinator, "_st_client")
+        assert not hasattr(coordinator, "smartthings_enabled")
+        assert not hasattr(coordinator, "local_only")
 
     def test_polling_option_off(self) -> None:
         assert _local_coordinator(polling=False).local_power_polling is False
 
 
-class TestSetupFallback:
+class TestSetup:
     @staticmethod
     def _hass():
         hass = build_hass()
@@ -76,58 +73,38 @@ class TestSetupFallback:
         return hass
 
     @pytest.mark.asyncio
-    async def test_unavailable_smartthings_sets_up_local_only(self) -> None:
-        from samsung_frame_art_v2 import async_setup_entry
-
-        hass = self._hass()
-        with patch(
-            "samsung_frame_art_v2._get_smartthings_data",
-            return_value=(None, None, False),
-        ), patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls:
-            cls.return_value.async_config_entry_first_refresh = AsyncMock()
-            assert await async_setup_entry(hass, build_entry()) is True
-
-        args = cls.call_args.args
-        assert args[2] is None and args[3] is None
-        hass.config_entries.async_update_entry.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_entry_without_smartthings_id_sets_up(self) -> None:
+    async def test_legacy_entry_sets_up_without_touching_its_data(self) -> None:
+        """A v3.3-v3.6 entry still carrying SmartThings keys just loads."""
         from samsung_frame_art_v2 import async_setup_entry
 
         hass = self._hass()
         entry = build_entry()
-        entry.data = {k: v for k, v in entry.data.items() if k != "smartthings_entry_id"}
-        with patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls:
+        with patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls, patch(
+            "samsung_frame_art_v2.ir.async_delete_issue"
+        ) as delete_issue:
             cls.return_value.async_config_entry_first_refresh = AsyncMock()
             assert await async_setup_entry(hass, entry) is True
 
+        assert cls.call_args.args == (hass, entry)
+        hass.config_entries.async_update_entry.assert_not_called()
+        # Repairs issues only SmartThings could raise are dropped.
+        deleted = {c.args[2] for c in delete_issue.call_args_list}
+        assert "st_auth_failed_entry-1" in deleted
+
     @pytest.mark.asyncio
-    async def test_smartthings_mid_setup_is_waited_for(self) -> None:
+    async def test_entry_without_smartthings_keys_sets_up(self) -> None:
         from samsung_frame_art_v2 import async_setup_entry
 
         hass = self._hass()
-        hass.config_entries.async_entries.return_value = [
-            MagicMock(state=ConfigEntryState.SETUP_IN_PROGRESS)
-        ]
-        with pytest.raises(ConfigEntryNotReady):
-            await async_setup_entry(hass, build_entry())
-
-    @pytest.mark.asyncio
-    async def test_smartthings_in_retry_is_not_waited_for(self) -> None:
-        """SETUP_RETRY can last forever (cloud down) — the old hang."""
-        from samsung_frame_art_v2 import async_setup_entry
-
-        hass = self._hass()
-        hass.config_entries.async_entries.return_value = [
-            MagicMock(state=ConfigEntryState.SETUP_RETRY)
-        ]
-        with patch(
-            "samsung_frame_art_v2._get_smartthings_data",
-            return_value=(None, None, False),
-        ), patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls:
+        entry = build_entry()
+        entry.data = {
+            k: v for k, v in entry.data.items() if not k.startswith("smartthings")
+        }
+        with patch("samsung_frame_art_v2.SamsungFrameCoordinator") as cls, patch(
+            "samsung_frame_art_v2.ir.async_delete_issue"
+        ):
             cls.return_value.async_config_entry_first_refresh = AsyncMock()
-            assert await async_setup_entry(hass, build_entry()) is True
+            assert await async_setup_entry(hass, entry) is True
 
 
 class TestLocalPowerEvidence:
@@ -258,7 +235,6 @@ class TestLocalUpdatePath:
         reader.assert_not_awaited()
         coordinator._ws_manager.connect.assert_not_awaited()
         assert coordinator.power_source_of_truth == POWER_SOURCE_CACHED
-        assert coordinator._no_evidence_issue_active is False
 
 
     @pytest.mark.asyncio
@@ -395,44 +371,6 @@ class TestWakeOnLan:
             coordinator._send_wol, ["192.168.1.255"]
         )
         assert coordinator._state_machine.state == TVPowerState.POWERING_ON
-
-
-class TestRebindOntoSmartThings:
-    @staticmethod
-    def _owner(devices: dict, *, loaded: bool = True):
-        owner = MagicMock()
-        owner.entry_id = "st-new"
-        owner.title = "My home"
-        owner.state = ConfigEntryState.LOADED if loaded else ConfigEntryState.SETUP_ERROR
-        owner.runtime_data = MagicMock(devices=devices)
-        return owner
-
-    def test_reloads_once_when_an_owning_account_loads(self) -> None:
-        coordinator = _local_coordinator()
-        coordinator.hass.async_create_task = MagicMock()
-        coordinator.hass.config_entries.async_entries.return_value = [
-            self._owner({"device-1": object()})
-        ]
-        coordinator._check_st_entry_binding()
-        coordinator._check_st_entry_binding()
-        coordinator.hass.async_create_task.assert_called_once()
-        coordinator.hass.config_entries.async_reload.assert_called_once_with("entry-1")
-
-    @pytest.mark.parametrize(
-        "owner_kwargs",
-        [
-            {"devices": {"someone-elses-tv": object()}},
-            {"devices": {"device-1": object()}, "loaded": False},
-        ],
-    )
-    def test_no_reload_without_a_usable_owner(self, owner_kwargs) -> None:
-        coordinator = _local_coordinator()
-        coordinator.hass.async_create_task = MagicMock()
-        coordinator.hass.config_entries.async_entries.return_value = [
-            self._owner(**owner_kwargs)
-        ]
-        coordinator._check_st_entry_binding()
-        coordinator.hass.async_create_task.assert_not_called()
 
 
 class TestPressReleaseKey:

@@ -93,7 +93,7 @@ class FrameTVArtModeSwitch(_OptimisticSwitch, FrameTVEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        """Available on cloud truth alone — never on the local session.
+        """Available on power truth alone — never on the local session.
 
         This used to also require `coordinator.art_mode_supported`, whose one
         writer is the WebSocket connect callback. That flag is False from
