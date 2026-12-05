@@ -11,6 +11,8 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
+
 import pytest
 
 from samsung_frame_art_v2.api.ip_control import (
@@ -686,3 +688,44 @@ class TestVendoredTokenRedaction:
                 if re.search(r"_LOG\w*\.\w+\(.*%s.*\btoken\b\)", line):
                     offenders.append(f"{path.name}:{lineno}: {line.strip()}")
         assert offenders == []
+
+
+class TestStaleConnectionRetry:
+    """v3.7.2: HA's shared session handed the TV's already-closed socket to
+    the next request (live: artModeControl OK, then getTVStates ->
+    ServerDisconnectedError). One retry on a fresh connection."""
+
+    @staticmethod
+    def _client(*answers):
+        from samsung_frame_art_v2.api.ip_control import IPControlClient
+
+        session = _Session(*answers)
+        return IPControlClient(session, "192.168.1.30", token="t" * 49), session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stale",
+        [aiohttp.ServerDisconnectedError(), aiohttp.ClientOSError(104, "reset")],
+    )
+    async def test_retries_once_then_succeeds(self, stale) -> None:
+        client, session = self._client(stale, _ok({"power": "powerOn"}))
+        with patch("samsung_frame_art_v2.api.ip_control.asyncio.sleep", AsyncMock()):
+            assert await client.get_power() is True
+        assert len(session.calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_gives_up_after_the_retry(self) -> None:
+        client, session = self._client(
+            aiohttp.ServerDisconnectedError(), aiohttp.ServerDisconnectedError()
+        )
+        with patch("samsung_frame_art_v2.api.ip_control.asyncio.sleep", AsyncMock()):
+            with pytest.raises(IPControlUnreachable):
+                await client.get_power()
+        assert len(session.calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_timeouts_are_not_retried(self) -> None:
+        client, session = self._client(asyncio.TimeoutError())
+        with pytest.raises(IPControlUnreachable):
+            await client.get_power()
+        assert len(session.calls) == 1

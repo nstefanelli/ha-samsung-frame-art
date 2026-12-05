@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.2] - 2026-12-05
+
+### Fixed
+
+- **IP Control reads failed inside Home Assistant.** The TV closes its end
+  after every reply, and HA's shared aiohttp session could hand the next
+  request that already-closed socket: live on HA 2026.12, `artModeControl`
+  succeeded and the `getTVStates` right after it failed with
+  `ServerDisconnectedError` / `ClientOSError`, so input, volume and mute were
+  never read. Those two errors (the request never reached the TV) are now
+  retried once on a fresh connection; timeouts are not retried.
+
 ## [3.7.1] - 2026-12-05
 
 Fixes from a four-reviewer code review of v3.7.0 (power/state logic, silent

@@ -185,20 +185,40 @@ class IPControlClient:
     async def _post(self, body: dict[str, Any], timeout: float) -> Any:
         method = body["method"]
         async with self._lock:
-            try:
-                async with self._session.post(
-                    self.url,
-                    data=json.dumps(body),
-                    headers=_HEADERS,
-                    ssl=ip_control_ssl_context(),
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    status = resp.status
-                    text = await resp.text()
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
-                raise IPControlUnreachable(
-                    f"IP Control {method} got no answer: {type(err).__name__}"
-                ) from None
+            for attempt in (1, 2):
+                try:
+                    async with self._session.post(
+                        self.url,
+                        data=json.dumps(body),
+                        headers=_HEADERS,
+                        ssl=ip_control_ssl_context(),
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        status = resp.status
+                        text = await resp.text()
+                    break
+                except (
+                    aiohttp.ServerDisconnectedError,
+                    aiohttp.ClientOSError,
+                ) as err:
+                    # The TV closes its end after every reply; HA's shared
+                    # session can still hand the next request that dead
+                    # socket (seen live on HA 2026.12: artModeControl OK, the
+                    # getTVStates right after it -> ServerDisconnectedError /
+                    # ClientOSError). The request never reached the TV, so a
+                    # single retry on a fresh connection is safe (v3.7.2).
+                    if attempt == 2:
+                        raise IPControlUnreachable(
+                            f"IP Control {method} got no answer: {type(err).__name__}"
+                        ) from None
+                    _LOGGER.debug(
+                        "IP Control %s hit a closed connection; retrying", method
+                    )
+                    await asyncio.sleep(0.2)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+                    raise IPControlUnreachable(
+                        f"IP Control {method} got no answer: {type(err).__name__}"
+                    ) from None
         if status in (401, 403):
             raise IPControlUnauthorized(f"IP Control {method}: HTTP {status}")
         if status != 200:
