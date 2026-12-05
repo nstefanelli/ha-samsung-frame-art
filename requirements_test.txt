@@ -15,5 +15,5 @@ pytest-asyncio==1.3.0
 pytest-homeassistant-custom-component==0.13.316
 websockets>=13
 websocket-client==1.9.0
-wakeonlan==3.3.0  # must match manifest.json's runtime pin (set in task 3) —
+wakeonlan==3.3.0  # = what HA core ships; manifest says >=3.3.0 (hassfest) —
                   # tests must resolve what production actually installs.

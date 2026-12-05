@@ -123,9 +123,10 @@ interpreter (no shims) to prove behavior against the *real* HA
 `DataUpdateCoordinator`/`Debouncer`, not a stub — keep that file's path
 assumptions in sync if the repo layout ever changes.
 
-`requirements_test.txt` pins `wakeonlan` to the same version as
-`manifest.json`'s runtime `requirements` entry — keep those two in
-lockstep if either changes.
+`requirements_test.txt` pins `wakeonlan` to the version Home Assistant core
+itself ships; `manifest.json` must say `>=` that version, because hassfest
+rejects an exact pin of a package core depends on. Bump both together when
+core moves.
 
 ## Working on this repo
 

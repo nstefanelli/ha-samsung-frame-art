@@ -12,8 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Hassfest: declare `network` in `after_dependencies` (v3.5.0's Wake-on-LAN
   subnet broadcast reads Home Assistant's network adapters).
-- `wakeonlan` pinned to 3.3.0, the version Home Assistant core now ships;
-  the old 3.1.0 pin conflicted with it.
+- `wakeonlan` requirement is now `>=3.3.0`: Home Assistant core ships 3.3.0
+  itself, conflicted with the old `==3.1.0` pin, and hassfest rejects an
+  exact pin of a package core depends on. Tests pin the 3.3.0 core ships.
 
 ## [3.5.0] - 2026-12-05
 
