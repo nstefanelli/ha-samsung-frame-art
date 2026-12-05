@@ -10,6 +10,7 @@ Refactored to use modular architecture with:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import random
 import time
@@ -28,7 +29,11 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .core.state_machine import TVStateMachine, TVPowerState, StateEvent
-from .core.st_entry import _get_smartthings_data, _is_usable_st_entry
+from .core.st_entry import (
+    _get_smartthings_data,
+    _is_usable_st_entry,
+    _usable_st_entry_owning,
+)
 from .samsungtvws.async_rest import SamsungTVAsyncRest
 from .core.retry import BackoffConfig
 from .api.smartthings import SmartThingsClient, SmartThingsConfig
@@ -36,6 +41,9 @@ from .api.websocket import WebSocketManager, WebSocketConfig
 from .api.art_mode import ArtModeAPI, ArtModeConfig
 
 from .const import (
+    CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
+    LOCAL_POWER_TIMEOUT, LOCAL_UNREACHABLE_OFF_POLLS,
+    LOCAL_POWER_OFF_HOLD_SECONDS, POWER_SOURCE_LOCAL,
     DOMAIN, CONF_HOST, CONF_MAC, CONF_PORT, CONF_TOKEN_FILE,
     CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_SMARTTHINGS_DEVICE_ID,
     DEFAULT_PORT, DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST,
@@ -149,6 +157,14 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # SmartThings account, so a later poll cannot queue a second reload.
         self._st_rebind_reload_scheduled = False
         self._st_enabled = bool(st_data and self._st_device_id and st_entry_id)
+
+        # Local-only mode (v3.5): no SmartThings, so the TV's own REST
+        # PowerState is the power evidence. This is a deliberate, opt-out
+        # exception to the "no background 8001 read" rule — see CLAUDE.md.
+        self._local_power_polling = bool(
+            entry.options.get(CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING)
+        )
+        self._local_unreachable_polls = 0
 
         # Initialize state machine. The callback only notifies listeners
         # (C#17); it must never publish a data dict, because the dict for the
@@ -466,6 +482,16 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     @property
     def smartthings_enabled(self) -> bool:
         return self._st_enabled
+
+    @property
+    def local_only(self) -> bool:
+        """True when running without SmartThings (v3.5)."""
+        return not self._st_enabled
+
+    @property
+    def local_power_polling(self) -> bool:
+        """True when local-only mode reads the TV's REST PowerState."""
+        return self.local_only and self._local_power_polling
 
     @property
     def connection_failures(self) -> int:
@@ -924,13 +950,16 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         self._check_st_entry_binding()
 
-        poll = await self._async_poll_smartthings()
+        if self.local_power_polling:
+            poll = await self._async_poll_local_power()
+        else:
+            poll = await self._async_poll_smartthings()
 
         st_power_on = poll.state == TVState.ON
         fresh_art = poll.state == TVState.ART_MODE
 
         if poll.state is not None:
-            if poll.established:
+            if poll.established and self._st_client:
                 self._power_truth_source = POWER_SOURCE_SMARTTHINGS
             self._note_evidence_recovered()
 
@@ -1158,6 +1187,14 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             self._check_and_fire_triggers()
             return self._build_data(local_data_stale=True)
 
+        if self.local_only and not self._local_power_polling:
+            # The user turned the only evidence source off. Not probing is
+            # then the configured behaviour, not an outage: serve the last
+            # state (commands still resolve it) and raise no Repairs issue.
+            self._power_truth_source = POWER_SOURCE_CACHED
+            self._last_successful_update = time.time()
+            return self._build_data(local_data_stale=True)
+
         # No usable power evidence this poll. Counted before the grace period
         # so the streak is measured from the first blind poll, not from the
         # end of the grace (otherwise the Repairs issue appears at 13).
@@ -1203,6 +1240,95 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         else:
             seconds = self._default_update_interval
         self.update_interval = timedelta(seconds=seconds)
+
+    async def _async_read_local_power_state(self) -> str | None:
+        """Read PowerState from the TV's REST API; None when it does not answer.
+
+        Never raises. A Frame that is fully off has its network stack down
+        and answers nothing (no ARP even), so it cannot be woken by this
+        read; a powered one answers in milliseconds.
+        """
+        try:
+            rest = SamsungTVAsyncRest(
+                host=self._host,
+                port=REST_API_PORT,
+                session=async_get_clientsession(self.hass),
+                timeout=LOCAL_POWER_TIMEOUT,
+            )
+            info = await asyncio.wait_for(
+                rest.rest_device_info(), timeout=LOCAL_POWER_TIMEOUT + 1
+            )
+        except Exception as err:  # noqa: BLE001 - any failure is "no answer"
+            _LOGGER.debug("Local power read for %s got no answer: %s", self._host, err)
+            return None
+        if not isinstance(info, dict):
+            return None
+        power_state = str((info.get("device") or {}).get("PowerState") or "")
+        return power_state.strip().lower() or None
+
+    async def _async_poll_local_power(self) -> _PollEvidence:
+        """Local-only power evidence from the TV's REST PowerState (v3.5).
+
+        - `on`: the panel is lit — with artwork or an input. Dispatched as
+          CONFIRMED_ON, which the table ignores from ART_MODE, so a lit art
+          panel is held; the art step then pairs `on` with the art channel's
+          status to move between ART_MODE and ON.
+        - `standby` (or any other value), or no answer for
+          LOCAL_UNREACHABLE_OFF_POLLS polls in a row: confirmed dark.
+
+        Neither is applied against intent it cannot judge: during POWERING_ON
+        a dark read is expected for the length of the wake (the state
+        machine's timeout resolves a wake that never lands), and during
+        POWERING_OFF an `on` read is the panel still going down.
+        """
+        poll = _PollEvidence()
+        raw_state = self._state_machine.state
+        power_state = await self._async_read_local_power_state()
+
+        if power_state is None:
+            if self._ws_manager.is_connected:
+                # A live session contradicts "the TV is gone"; a missed REST
+                # answer next to it is noise, not evidence.
+                self._local_unreachable_polls = 0
+                return poll
+            self._local_unreachable_polls += 1
+            if self._local_unreachable_polls < LOCAL_UNREACHABLE_OFF_POLLS:
+                return poll
+        else:
+            self._local_unreachable_polls = 0
+
+        if power_state == "on":
+            if raw_state == TVPowerState.POWERING_OFF:
+                return poll
+            before = self._state_machine.state
+            if raw_state not in (
+                TVPowerState.ENTERING_ART_MODE,
+                TVPowerState.EXITING_ART_MODE,
+            ):
+                # Art transitions run between two lit states, so `on` cannot
+                # judge them; the art channel's own events resolve those.
+                self._state_machine.process_event(StateEvent.CONFIRMED_ON)
+            # "Powered", like SmartThings' switch=on: the art step pairs it
+            # with the art channel's status, which is what moves a panel
+            # between ART_MODE and ON (art=off alone is ambiguous).
+            poll.state = TVState.ON
+            poll.established = self._state_machine.state != before or (
+                self.tv_state in (TVState.ON, TVState.ART_MODE)
+            )
+            if poll.established:
+                self._power_truth_source = POWER_SOURCE_LOCAL
+            return poll
+
+        # Dark: `standby`, or silent long enough to count.
+        if raw_state == TVPowerState.POWERING_ON:
+            return poll
+        poll.state = TVState.OFF
+        self._state_machine.process_event(StateEvent.CONFIRMED_OFF)
+        poll.established = self.tv_state == TVState.OFF
+        if poll.established:
+            self._power_truth_source = POWER_SOURCE_LOCAL
+            self._revoke_art_confirmation()
+        return poll
 
     async def _async_poll_smartthings(self) -> _PollEvidence:
         """Read SmartThings and apply whatever it establishes."""
@@ -1474,7 +1600,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         the device there is nothing to re-bind onto, and reloading anyway
         would loop.
         """
-        if not self._st_enabled or self._st_rebind_reload_scheduled:
+        if self._st_rebind_reload_scheduled:
+            return
+        if not self._st_enabled:
+            # Local-only (v3.5): reload onto SmartThings the moment an
+            # account that lists this TV is loaded again (e.g. after a
+            # reauth), so cloud evidence returns without a restart.
+            owner = _usable_st_entry_owning(self.hass, self._st_device_id)
+            if owner is None:
+                return
+            self._st_rebind_reload_scheduled = True
+            _LOGGER.warning(
+                "SmartThings entry %s (%s) is loaded and owns %s; reloading "
+                "to leave local-only mode",
+                owner.entry_id,
+                owner.title,
+                self._host,
+            )
+            self.hass.async_create_task(
+                self.hass.config_entries.async_reload(self.entry.entry_id)
+            )
             return
         st_entry = self.hass.config_entries.async_get_entry(self._st_entry_id)
         if st_entry is not None and _is_usable_st_entry(st_entry):
@@ -1750,15 +1895,50 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("SmartThings health check failed: %s", err)
             return None
 
-    def _send_wol(self) -> None:
+    async def _async_wol_broadcasts(self) -> list[str]:
+        """Broadcast addresses of HA's own subnets that contain the TV.
+
+        255.255.255.255 leaves through the default-route interface, which on
+        a multi-homed host is often not the TV's network; the subnet
+        broadcast is sent out of the interface that is (v3.5). Empty when
+        the host is not an IP or HA has no adapter on the TV's subnet.
+        """
+        try:
+            from homeassistant.components.network import async_get_adapters
+
+            target = ipaddress.ip_address(self._host)
+            adapters = await async_get_adapters(self.hass)
+        except Exception as err:  # noqa: BLE001 - best effort only
+            _LOGGER.debug("No WoL subnet broadcast for %s: %s", self._host, err)
+            return []
+        broadcasts: set[str] = set()
+        for adapter in adapters:
+            for ipv4 in adapter.get("ipv4") or []:
+                try:
+                    network = ipaddress.ip_network(
+                        f"{ipv4['address']}/{ipv4['network_prefix']}", strict=False
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if target in network and network.prefixlen < 31:
+                    broadcasts.add(str(network.broadcast_address))
+        return sorted(broadcasts)
+
+    def _send_wol(self, broadcasts: list[str] | None = None) -> None:
         """Send WoL magic packets (runs in executor).
 
-        Sends both the default broadcast (same-subnet case) and a packet
-        directed at the TV's IP: HA and the TVs are on different VLANs, so
-        the broadcast doesn't route, but the directed packet reaches a TV
-        whose NIC is still up (standby keeps the network stack alive).
+        Sends the default broadcast, the broadcast of every HA subnet that
+        contains the TV (the only one that reaches a TV whose network stack
+        is fully down — it answers no ARP, so a unicast packet never leaves
+        the host), and a packet directed at the TV's IP for a TV routed from
+        another VLAN whose NIC is still up.
         """
         wakeonlan.send_magic_packet(self._mac)
+        for broadcast in broadcasts or ():
+            try:
+                wakeonlan.send_magic_packet(self._mac, ip_address=broadcast)
+            except OSError as err:
+                _LOGGER.debug("WoL broadcast to %s failed: %s", broadcast, err)
         try:
             wakeonlan.send_magic_packet(self._mac, ip_address=self._host)
         except OSError as err:
@@ -1850,7 +2030,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     return
 
         if self._mac:
-            await self.hass.async_add_executor_job(self._send_wol)
+            broadcasts = await self._async_wol_broadcasts()
+            await self.hass.async_add_executor_job(self._send_wol, broadcasts)
             if self._st_client:
                 self._st_client.invalidate_health_cache()
             self._state_machine.process_event(StateEvent.CMD_POWER_ON)
@@ -1912,6 +2093,24 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 await self.async_request_refresh()
                 return
             _LOGGER.warning("SmartThings power off failed, trying KEY_POWER")
+
+        # Local-only (v3.5): a HELD KEY_POWER powers a Frame fully off from
+        # the TV input and from art mode alike, so unlike the click below it
+        # is safe from a lit art panel. Only on a confirmed-lit panel: with
+        # anything less there is nothing to hold the key against.
+        if (
+            self.local_only
+            and self._ws_manager.remote_connected
+            and self.tv_state in (TVState.ON, TVState.ART_MODE)
+        ):
+            if await self._ws_manager.hold_key(
+                "KEY_POWER", LOCAL_POWER_OFF_HOLD_SECONDS
+            ):
+                await self._async_release_session_after_command()
+                _LOGGER.info("Held KEY_POWER sent to %s", self._host)
+                await self.async_request_refresh()
+                return
+            _LOGGER.warning("Held KEY_POWER failed for %s", self._host)
 
         # Fallback to KEY_POWER — only when the remote channel is usable
         # (C18: that channel is all a key needs, and it can outlive the art

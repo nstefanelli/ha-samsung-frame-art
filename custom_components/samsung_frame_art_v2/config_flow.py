@@ -23,6 +23,7 @@ from .const import (
     CONF_SMARTTHINGS_ENTRY_ID, CONF_MODEL, CONF_SW_VERSION,
     CONFIG_FLOW_REST_TIMEOUT, DEFAULT_NAME, DEFAULT_PORT,
     DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST, REST_API_PORT,
+    CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
     token_file_path,
 )
 from .samsungtvws.async_rest import SamsungTVAsyncRest
@@ -486,6 +487,9 @@ class SamsungFrameArtOptionsFlow(OptionsFlow):
                 data={
                     CONF_UPDATE_INTERVAL: user_input.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
                     CONF_SOURCE_LIST: source_list,
+                    CONF_LOCAL_POWER_POLLING: user_input.get(
+                        CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING
+                    ),
                 },
             )
 
@@ -501,9 +505,19 @@ class SamsungFrameArtOptionsFlow(OptionsFlow):
                     default=options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
                 ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
                 vol.Optional("source_list_text", default=source_list_text): cv.string,
+                vol.Optional(
+                    CONF_LOCAL_POWER_POLLING,
+                    default=options.get(
+                        CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING
+                    ),
+                ): cv.boolean,
             }),
             description_placeholders={
-                "smartthings_note": "This integration uses the built-in SmartThings integration for OAuth. Token refresh is handled automatically.",
+                "smartthings_note": (
+                    "SmartThings is optional. Without it the integration runs "
+                    "local-only: power on via Wake-on-LAN, power state from the "
+                    "TV's own REST API."
+                ),
             },
         )
 

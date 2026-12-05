@@ -31,7 +31,10 @@ _LOGGER = logging.getLogger(__name__)
 # 2: identity re-rooted from the TV's IP onto the SmartThings device id (D4).
 CONFIG_ENTRY_VERSION = 2
 
-from .core.st_entry import _get_smartthings_data
+from .core.st_entry import (
+    _get_smartthings_data,
+    _smartthings_setup_in_progress,
+)
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate a config entry to the current version.
@@ -163,22 +166,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Samsung Frame Art Mode v2 from a config entry."""
     st_entry_id = entry.data.get(CONF_SMARTTHINGS_ENTRY_ID)
 
-    if not st_entry_id:
-        _LOGGER.error("No SmartThings entry ID configured")
-        raise ConfigEntryNotReady("SmartThings integration not configured")
+    # A SmartThings entry that is mid-setup (e.g. being reloaded) is worth
+    # waiting for. Anything else that leaves us without SmartThings — no
+    # entry at all, a dead OAuth grant, a cloud that keeps failing — runs
+    # local-only (v3.5) instead of leaving the TV unavailable: every local
+    # path already works without the cloud, and the coordinator reloads us
+    # onto SmartThings by itself once an account that owns the TV loads.
+    if _smartthings_setup_in_progress(hass):
+        raise ConfigEntryNotReady("SmartThings integration is still setting up")
 
-    # Get the SmartThings runtime_data from the built-in integration.
-    # actual_st_entry_id may differ from st_entry_id if SmartThings was re-configured.
-    st_data, actual_st_entry_id, st_entry_owns_device = _get_smartthings_data(
-        hass, st_entry_id, entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
-    )
-    if not st_data:
-        raise ConfigEntryNotReady(
-            "SmartThings integration not ready. "
-            "Make sure it's configured and loaded."
+    st_data = None
+    actual_st_entry_id = None
+    st_entry_owns_device = False
+    if st_entry_id:
+        # actual_st_entry_id may differ from st_entry_id if SmartThings was
+        # re-configured.
+        st_data, actual_st_entry_id, st_entry_owns_device = _get_smartthings_data(
+            hass, st_entry_id, entry.data.get(CONF_SMARTTHINGS_DEVICE_ID)
         )
 
-    if actual_st_entry_id != st_entry_id and st_entry_owns_device:
+    if not st_data:
+        _LOGGER.warning(
+            "SmartThings is not available for %s; running in local-only mode "
+            "(power on via Wake-on-LAN, state from the TV's own REST API)",
+            entry.title,
+        )
+    elif actual_st_entry_id != st_entry_id and st_entry_owns_device:
         # Heal the stored id (S#2a). Safe here: our update listener is only
         # registered at the END of this function, so this write cannot
         # trigger the reload-mid-setup that `_async_discover_mac` guards
@@ -208,7 +221,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry.data.get(CONF_SMARTTHINGS_DEVICE_ID),
         )
 
-    _LOGGER.debug("Got SmartThings data from built-in integration (devices: %d)", len(st_data.devices))
+    if st_data:
+        _LOGGER.debug(
+            "Got SmartThings data from built-in integration (devices: %d)",
+            len(st_data.devices),
+        )
 
     # Create coordinator with SmartThings data (contains devices dict and client)
     # Pass actual_st_entry_id so _get_token() looks up the correct (current) entry.

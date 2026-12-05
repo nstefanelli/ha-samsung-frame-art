@@ -40,6 +40,40 @@ def _st_entry_has_device(entry: ConfigEntry, device_id: str | None) -> bool:
         return False
 
 
+def _smartthings_setup_in_progress(hass: HomeAssistant) -> bool:
+    """Whether a SmartThings entry is setting up right now.
+
+    Only this state is worth a `ConfigEntryNotReady`: the entry is about to
+    become usable. SETUP_RETRY / SETUP_ERROR (cloud down, OAuth grant dead)
+    can last indefinitely, and waiting on them is exactly what used to leave
+    a perfectly reachable TV unavailable (v3.5 local-only mode).
+    """
+    return any(
+        entry.state is ConfigEntryState.SETUP_IN_PROGRESS
+        for entry in hass.config_entries.async_entries(SMARTTHINGS_DOMAIN)
+    )
+
+
+def _usable_st_entry_owning(
+    hass: HomeAssistant, device_id: str | None
+) -> ConfigEntry | None:
+    """A loaded SmartThings entry that lists this TV, if one exists.
+
+    Quiet on purpose: local-only mode asks this on every poll to notice
+    SmartThings coming back, so it must not log.
+    """
+    if not device_id:
+        return None
+    return next(
+        (
+            entry
+            for entry in hass.config_entries.async_entries(SMARTTHINGS_DOMAIN)
+            if _is_usable_st_entry(entry) and _st_entry_has_device(entry, device_id)
+        ),
+        None,
+    )
+
+
 def _get_smartthings_data(
     hass: HomeAssistant, st_entry_id: str, device_id: str | None = None
 ):
@@ -130,7 +164,9 @@ def _get_smartthings_data(
                     device_id,
                 )
     if not st_entry:
-        _LOGGER.error("No loaded SmartThings config entry found")
+        # Not an error since v3.5: without SmartThings the integration runs
+        # local-only, and setup logs that once at WARNING.
+        _LOGGER.debug("No loaded SmartThings config entry found")
         return None, None, False
 
     st_data = st_entry.runtime_data

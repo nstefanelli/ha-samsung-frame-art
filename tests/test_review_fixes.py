@@ -56,7 +56,7 @@ class TestAuthFallThrough:
         await coordinator.async_power_on()
 
         coordinator.hass.async_add_executor_job.assert_awaited_once_with(
-            coordinator._send_wol
+            coordinator._send_wol, []
         )
 
     @pytest.mark.asyncio

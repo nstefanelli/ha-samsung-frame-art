@@ -559,6 +559,40 @@ class WebSocketManager:
         )
         return await self._send_remote_command(command, f"send key {key}")
 
+    async def hold_key(self, key: str, seconds: float) -> bool:
+        """Press and hold a remote key, then release it.
+
+        A held KEY_POWER is how a Frame powers fully off from either the TV
+        input or art mode; a click only toggles between the two (v3.5).
+
+        Returns True only when both the press and the release were sent. A
+        failed release is logged: the TV ends the hold on its own when the
+        session drops, so there is nothing further to undo.
+        """
+        if not self._remote_transport_ready(f"hold key {key}"):
+            return False
+
+        def _command(cmd: str) -> SamsungTVCommand:
+            return SamsungTVCommand(
+                "ms.remote.control",
+                {
+                    "Cmd": cmd,
+                    "DataOfCmd": key,
+                    "Option": "false",
+                    "TypeOfRemote": "SendRemoteKey",
+                },
+            )
+
+        if not await self._send_remote_command(_command("Press"), f"press key {key}"):
+            return False
+        await asyncio.sleep(seconds)
+        released = await self._send_remote_command(
+            _command("Release"), f"release key {key}"
+        )
+        if not released:
+            _LOGGER.warning("Release of held %s failed on %s", key, self._config.host)
+        return released
+
     async def run_app(self, app_id: str) -> bool:
         """Launch an application.
 

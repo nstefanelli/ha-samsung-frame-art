@@ -64,6 +64,8 @@ async def async_get_config_entry_diagnostics(
             "port": coordinator.port,
             "art_mode_supported": coordinator.art_mode_supported,
             "smartthings_enabled": coordinator.smartthings_enabled,
+            "local_only": coordinator.local_only,
+            "local_power_polling": coordinator.local_power_polling,
         }
 
         diagnostics_data["state"] = {

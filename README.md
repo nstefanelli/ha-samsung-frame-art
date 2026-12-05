@@ -18,6 +18,36 @@ A Home Assistant custom integration for Samsung Frame TVs that provides comprehe
 5. Enable "IP Remote" on the TV:
    - Settings > General > Network > Expert Settings > IP Remote = On
 
+## Local-only mode (no SmartThings)
+
+If the SmartThings integration is missing, needs reauthentication, or keeps
+failing, a TV that was already set up keeps working locally instead of going
+unavailable:
+
+- **Power on**: Wake-on-LAN, also sent to the broadcast address of Home
+  Assistant's own subnet that contains the TV, so a TV whose network stack is
+  fully asleep still receives it. Home Assistant needs an interface on the
+  TV's subnet for that (a second NIC or VLAN interface is enough).
+- **Power off**: a held KEY_POWER, which turns a Frame fully off from the TV
+  input and from art mode.
+- **Power state**: the TV's own REST API (`PowerState` on port 8001), read once
+  per update. A Frame that is fully off does not answer at all; two silent
+  updates in a row count as off.
+- **Art mode, artwork, sources, keys**: unchanged, over the local WebSocket.
+
+The REST read can be turned off under the integration's options ("Read power
+state from the TV when SmartThings is unavailable") if a TV ever wakes up by
+itself; state then only updates when you send a command. As soon as a
+SmartThings account that lists the TV is loaded again, the integration
+reloads itself back onto SmartThings.
+
+Samsung TVs only accept the local remote-control WebSocket from clients on
+their own subnet. If Home Assistant reaches the TV through a router, the TV
+answers every connection with `ms.channel.timeOut` and never shows the
+"Allow" prompt.
+
+Adding a *new* TV still requires SmartThings during setup.
+
 ## Installation
 
 ### HACS (Recommended)

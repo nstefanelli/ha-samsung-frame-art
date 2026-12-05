@@ -9,7 +9,8 @@ addresses, MAC addresses, or device identifiers — examples below use
 
 The integration controls a Samsung Frame TV over two independent transports:
 the built-in **SmartThings** cloud integration (source of power/on-off
-truth) and a locally vendored **`samsungtvws`** WebSocket client (source of
+truth when present — since v3.5 it is optional at runtime, see local-only
+mode in the README and CHANGELOG) and a locally vendored **`samsungtvws`** WebSocket client (source of
 Art Mode detail: current artwork, brightness, matte, slideshow). Combining
 two independently-lagging, independently-flaky sources for one boolean
 ("is the TV on") is the whole design problem this integration solves.
@@ -77,12 +78,23 @@ These rules govern connection lifecycle, independent of power evidence:
   manage connection-owned metadata/caches — never power state.
 - **Automatic refresh never opens TCP/WS while power truth is missing.** A
   new connection requires direct SmartThings ON/Art evidence with exact
-  ONLINE health, or an explicit user power-on action.
+  ONLINE health, a local-only REST `PowerState: on` read (below), or an
+  explicit user power-on action.
 - **Never reintroduce a background 8001/8002 reachability probe** (e.g. a
   resurrected `_async_check_tv_on()`). These TVs can wake *from* a probe —
   this was the root cause of a real false-wake incident. Any code that
   opens a socket to the TV's control ports outside of a user-initiated
-  action is a regression.
+  action is a regression. **The one sanctioned exception** (v3.5) is
+  `_async_poll_local_power()`: a single REST GET of `/api/v2/` per update,
+  only in local-only mode (no SmartThings), and only while the
+  `local_power_polling` option is on. It exists because without SmartThings
+  there is no other power evidence; a fully-off Frame answers nothing, so it
+  cannot be woken by it. Do not widen it — no WebSocket, no 8002, no
+  reachability semantics beyond "answered / did not answer twice in a row".
+- Samsung TVs refuse the remote-control WebSocket from clients outside
+  their own subnet (immediate `ms.channel.timeOut`, no Allow prompt), so an
+  HA host routed to the TV can never pair. Local mode needs HA to have an
+  interface on the TV's subnet.
 - Samsung WebSocket tokens are bound to the client `name` string; a client
   reconnecting under a different name gets an immediate `ms.channel.timeOut`
   even with a valid token file on disk — don't change the client name

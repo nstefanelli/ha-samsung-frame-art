@@ -22,6 +22,9 @@ CONF_SMARTTHINGS_DEVICE_ID = "smartthings_device_id"
 CONF_MODEL = "model"
 CONF_SW_VERSION = "sw_version"
 CONF_SMARTTHINGS_ENTRY_ID = "smartthings_entry_id"
+# Local-only mode (v3.5): read the TV's own REST PowerState as power evidence
+# when SmartThings is unavailable. Option, default on.
+CONF_LOCAL_POWER_POLLING = "local_power_polling"
 
 
 def identity_root(entry_data: Mapping[str, Any]) -> str:
@@ -59,6 +62,16 @@ DEFAULT_UPDATE_INTERVAL = 30
 # Connection and API constants
 REST_API_PORT = 8001
 REST_API_TIMEOUT = 1.0
+# Local-only mode (v3.5). The power read is a plain GET of /api/v2/ on the
+# REST port; a TV that is fully off does not answer at all, so "no answer" is
+# off evidence — but only after this many consecutive silent polls, so one
+# dropped packet cannot report a lit panel as dark.
+DEFAULT_LOCAL_POWER_POLLING = True
+LOCAL_POWER_TIMEOUT = 3.0
+LOCAL_UNREACHABLE_OFF_POLLS = 2
+# A held KEY_POWER powers a Frame fully off from TV *and* from art mode (a
+# short press only toggles between the two). Verified live on an LS03B.
+LOCAL_POWER_OFF_HOLD_SECONDS = 3.5
 MAX_CONNECTION_FAILURES = 3
 
 # Exponential backoff configuration (v3.0+)
@@ -290,6 +303,7 @@ PANEL_STATE_UNKNOWN = "unknown"
 POWER_SOURCE_SMARTTHINGS = "smartthings"
 POWER_SOURCE_WEBSOCKET = "websocket"
 POWER_SOURCE_CACHED = "cached"
+POWER_SOURCE_LOCAL = "local_rest"
 
 # App IDs (verified for Samsung Frame TVs)
 APPS = {

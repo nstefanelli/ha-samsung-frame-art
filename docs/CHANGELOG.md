@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-05
+
+### Added — local-only mode: no SmartThings required at runtime
+
+Setup no longer refuses to start when SmartThings is unavailable. Only a
+SmartThings entry that is *mid-setup* is waited for (`ConfigEntryNotReady`);
+a missing entry, a dead OAuth grant (`SETUP_ERROR`, e.g. the account-link
+refresh returning 400) or a cloud stuck in `SETUP_RETRY` now load the TV in
+local-only mode instead of leaving every entity `unavailable` indefinitely.
+The coordinator reloads itself back onto SmartThings as soon as a loaded
+account lists the TV again.
+
+In local-only mode:
+
+- **Power evidence** comes from the TV's own REST `PowerState` (port 8001),
+  read once per update: `on` → lit (held as `ART_MODE` when the panel is
+  already known to show art — a Frame in art mode also reports `on`, and the
+  art channel tells the two apart once the session is up); `standby`, or no
+  answer for 2 consecutive updates → `OFF`. A dark read never cancels a
+  pending power-on and an `on` read never cancels a pending power-off. A
+  missed answer next to a live WebSocket session is ignored.
+- **Power off** sends a held KEY_POWER (3.5 s), which takes a Frame fully off
+  from the TV input and from art mode alike. Only from a confirmed-lit panel.
+- **Wake-on-LAN** also targets the broadcast address of each Home Assistant
+  subnet that contains the TV. 255.255.255.255 leaves through the
+  default-route interface, and the unicast packet needs an ARP answer that a
+  fully asleep Frame does not give, so on a multi-homed host neither reached
+  it (applies to SmartThings mode too).
+- New option **`local_power_polling`** (default on) turns the REST read off;
+  the entity then serves its last state without raising the
+  `no_power_evidence` Repairs issue.
+
+This is a deliberate exception to the v3.2.1 "no background 8001/8002
+probe" invariant, and only in local-only mode: measured live on an LS03B
+(2022) and an LS03FW (2025) on 2026-12-03/05, a fully-off Frame answers
+nothing (not even ARP from the gateway), so a read cannot wake it, and
+repeated reads of a 2025 Frame in standby never woke it. CLAUDE.md is
+updated to say so.
+
+Also measured: Samsung TVs answer the remote-control WebSocket from another
+subnet with an immediate `ms.channel.timeOut` and no Allow prompt, even with
+a valid token — the same client name on the TV's own subnet connected and
+received its token instantly.
+
+### Changed
+
+- "No loaded SmartThings config entry found" is logged at DEBUG (setup logs
+  one WARNING when it falls back to local-only).
+- Diagnostics report `local_only` and `local_power_polling`.
+
 ## [3.4.3] - 2026-08-26
 
 ### Fixed — a standby REST read no longer cancels an in-flight power-on

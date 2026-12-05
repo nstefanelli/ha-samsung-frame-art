@@ -139,7 +139,7 @@ class TestPowerOnHealthGate:
         # Cloud power_on must NOT be called; WoL executor job must be
         coordinator._st_client.power_on.assert_not_awaited()
         coordinator.hass.async_add_executor_job.assert_awaited_once_with(
-            coordinator._send_wol
+            coordinator._send_wol, []
         )
 
     @pytest.mark.asyncio

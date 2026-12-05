@@ -57,7 +57,11 @@
         "description": "{smartthings_note}\n\nUpdate how often the integration polls, and the list of input sources it offers.",
         "data": {
           "update_interval": "Update interval (seconds)",
-          "source_list_text": "Source List (Name=KEY per line)"
+          "source_list_text": "Source List (Name=KEY per line)",
+          "local_power_polling": "Read power state from the TV when SmartThings is unavailable"
+        },
+        "data_description": {
+          "local_power_polling": "Local-only mode reads the TV's REST API once per update to tell on from off. Turn this off if a TV wakes up by itself; the state then only updates when you send a command."
         }
       }
     }
