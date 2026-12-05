@@ -43,7 +43,8 @@ from .api.art_mode import ArtModeAPI, ArtModeConfig
 from .const import (
     CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
     LOCAL_POWER_TIMEOUT, LOCAL_UNREACHABLE_OFF_POLLS,
-    LOCAL_POWER_OFF_HOLD_SECONDS, POWER_SOURCE_LOCAL,
+    LOCAL_POWER_OFF_MAX_HOLD, LOCAL_POWER_OFF_POLL_INTERVAL, WOL_PACKET_REPEATS,
+    POWER_SOURCE_LOCAL,
     DOMAIN, CONF_HOST, CONF_MAC, CONF_PORT, CONF_TOKEN_FILE,
     CONF_UPDATE_INTERVAL, CONF_SOURCE_LIST, CONF_SMARTTHINGS_DEVICE_ID,
     DEFAULT_PORT, DEFAULT_UPDATE_INTERVAL, DEFAULT_SOURCE_LIST,
@@ -1212,7 +1213,14 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 self._last_successful_update = time.time()
                 return self._build_data(local_data_stale=True)
 
-        if poll.cloud_contact or self._get_status_from_runtime_data():
+        if (
+            poll.cloud_contact
+            # Local-only: a single unanswered REST read is not yet "off"
+            # (LOCAL_UNREACHABLE_OFF_POLLS), but it is not an outage either.
+            # Going unavailable here made HA drop the user's turn_on.
+            or self.local_power_polling
+            or self._get_status_from_runtime_data()
+        ):
             # SmartThings answered, just not with anything that resolves the
             # panel. That is a describable condition, not an unavailable
             # entity (D3).
@@ -1321,6 +1329,12 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         # Dark: `standby`, or silent long enough to count.
         if raw_state == TVPowerState.POWERING_ON:
+            # Still dark mid-wake: the magic packet may simply not have
+            # landed (a half-awake Frame ignored a single one). Resend; the
+            # state machine's timeout still bounds the whole attempt.
+            if self._mac:
+                broadcasts = await self._async_wol_broadcasts()
+                await self.hass.async_add_executor_job(self._send_wol, broadcasts)
             return poll
         poll.state = TVState.OFF
         self._state_machine.process_event(StateEvent.CONFIRMED_OFF)
@@ -1933,16 +1947,19 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         the host), and a packet directed at the TV's IP for a TV routed from
         another VLAN whose NIC is still up.
         """
-        wakeonlan.send_magic_packet(self._mac)
-        for broadcast in broadcasts or ():
+        for attempt in range(WOL_PACKET_REPEATS):
+            if attempt:
+                time.sleep(0.2)
+            wakeonlan.send_magic_packet(self._mac)
+            for broadcast in broadcasts or ():
+                try:
+                    wakeonlan.send_magic_packet(self._mac, ip_address=broadcast)
+                except OSError as err:
+                    _LOGGER.debug("WoL broadcast to %s failed: %s", broadcast, err)
             try:
-                wakeonlan.send_magic_packet(self._mac, ip_address=broadcast)
+                wakeonlan.send_magic_packet(self._mac, ip_address=self._host)
             except OSError as err:
-                _LOGGER.debug("WoL broadcast to %s failed: %s", broadcast, err)
-        try:
-            wakeonlan.send_magic_packet(self._mac, ip_address=self._host)
-        except OSError as err:
-            _LOGGER.debug("Directed WoL to %s failed: %s", self._host, err)
+                _LOGGER.debug("Directed WoL to %s failed: %s", self._host, err)
 
     async def async_power_on(self) -> None:
         """Turn on the TV."""
@@ -2041,6 +2058,26 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         raise CommandError("Failed to power on TV", command="power_on")
 
+    async def _async_local_hold_power_off(self) -> bool:
+        """Hold KEY_POWER until the TV itself leaves "on" (v3.5.2).
+
+        Returns True once REST reads anything but "on" (standby, or no
+        answer) — the session is then dropped by the caller WITHOUT a
+        release, because a release reaching a TV that is already in standby
+        is read as a new press and turns it straight back on. If the TV is
+        still on after LOCAL_POWER_OFF_MAX_HOLD the key is released and
+        False returned.
+        """
+        if not await self._ws_manager.press_key("KEY_POWER"):
+            return False
+        deadline = time.monotonic() + LOCAL_POWER_OFF_MAX_HOLD
+        while time.monotonic() < deadline:
+            await asyncio.sleep(LOCAL_POWER_OFF_POLL_INTERVAL)
+            if await self._async_read_local_power_state() != "on":
+                return True
+        await self._ws_manager.release_key("KEY_POWER")
+        return False
+
     async def _async_release_session_after_command(self) -> None:
         """Tear the local session down without making the user wait (Perf 8).
 
@@ -2098,19 +2135,19 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # the TV input and from art mode alike, so unlike the click below it
         # is safe from a lit art panel. Only on a confirmed-lit panel: with
         # anything less there is nothing to hold the key against.
+        local_attempted = False
         if (
             self.local_only
             and self._ws_manager.remote_connected
             and self.tv_state in (TVState.ON, TVState.ART_MODE)
         ):
-            if await self._ws_manager.hold_key(
-                "KEY_POWER", LOCAL_POWER_OFF_HOLD_SECONDS
-            ):
+            local_attempted = True
+            if await self._async_local_hold_power_off():
                 await self._async_release_session_after_command()
-                _LOGGER.info("Held KEY_POWER sent to %s", self._host)
+                _LOGGER.info("Held KEY_POWER took %s to standby", self._host)
                 await self.async_request_refresh()
                 return
-            _LOGGER.warning("Held KEY_POWER failed for %s", self._host)
+            _LOGGER.warning("Held KEY_POWER did not power off %s", self._host)
 
         # Fallback to KEY_POWER — only when the remote channel is usable
         # (C18: that channel is all a key needs, and it can outlive the art
@@ -2122,7 +2159,11 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # for OFF / STANDBY / UNKNOWN, so "not ON" silently included the
         # ambiguous off-or-art STANDBY — and if that panel is actually
         # showing art, KEY_POWER turns the TV fully ON. That is the 3am wake.
-        if self._ws_manager.remote_connected:
+        if local_attempted:
+            # The click below only toggles a Frame into art mode; after a
+            # failed local hold that would be a wrong result, not a fallback.
+            pass
+        elif self._ws_manager.remote_connected:
             if self.art_mode_status != ArtModeStatus.OFF:
                 _LOGGER.warning(
                     "Skipping KEY_POWER power-off for %s: the panel is not "

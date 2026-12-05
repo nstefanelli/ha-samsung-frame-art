@@ -14,10 +14,10 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from samsung_frame_art_v2.const import (
-    LOCAL_POWER_OFF_HOLD_SECONDS,
     POWER_SOURCE_CACHED,
     POWER_SOURCE_LOCAL,
     TVState,
+    WOL_PACKET_REPEATS,
 )
 from samsung_frame_art_v2.coordinator import SamsungFrameCoordinator
 from samsung_frame_art_v2.core.state_machine import TVPowerState
@@ -240,6 +240,15 @@ class TestLocalUpdatePath:
         assert data is not None
 
     @pytest.mark.asyncio
+    async def test_one_silent_read_is_not_unavailable(self) -> None:
+        """HA drops service calls to unavailable entities (lost a turn_on)."""
+        coordinator = _local_coordinator()
+        _reads(coordinator, None)
+        data = await coordinator._async_update_data()
+        assert data is not None
+        assert coordinator.power_source_of_truth == POWER_SOURCE_CACHED
+
+    @pytest.mark.asyncio
     async def test_polling_off_reads_nothing_and_stays_available(self) -> None:
         coordinator = _local_coordinator(polling=False)
         reader = _reads(coordinator)
@@ -274,36 +283,63 @@ class TestLocalUpdatePath:
 
 
 class TestLocalPowerOff:
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", [TVPowerState.ON, TVPowerState.ART_MODE])
-    async def test_holds_key_power_from_a_lit_panel(self, state) -> None:
+    @staticmethod
+    def _armed(state, *reads):
         coordinator = _local_coordinator()
         _force(coordinator, state)
         ws = coordinator._ws_manager
         ws.remote_connected = True
-        ws.hold_key = AsyncMock(return_value=True)
+        ws.press_key = AsyncMock(return_value=True)
+        ws.release_key = AsyncMock(return_value=True)
         ws.send_key = AsyncMock(return_value=True)
+        _reads(coordinator, *reads)
+        return coordinator, ws
 
-        await coordinator.async_power_off()
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [TVPowerState.ON, TVPowerState.ART_MODE])
+    async def test_holds_until_standby_and_never_releases(self, state) -> None:
+        """A release reaching a TV already in standby turns it back on."""
+        # 3 reads drive the hold; the 4th is the post-command refresh.
+        coordinator, ws = self._armed(state, "on", "on", "standby", "standby")
+        with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()):
+            await coordinator.async_power_off()
 
-        ws.hold_key.assert_awaited_once_with(
-            "KEY_POWER", LOCAL_POWER_OFF_HOLD_SECONDS
-        )
+        ws.press_key.assert_awaited_once_with("KEY_POWER")
+        ws.release_key.assert_not_awaited()
         ws.send_key.assert_not_awaited()
-        assert coordinator._state_machine.state == TVPowerState.POWERING_OFF
+        ws.disconnect.assert_awaited()
+        assert coordinator._async_read_local_power_state.await_count == 4
+        assert coordinator.tv_state == TVState.OFF
+
+    @pytest.mark.asyncio
+    async def test_silence_also_ends_the_hold(self) -> None:
+        coordinator, ws = self._armed(TVPowerState.ART_MODE, None)
+        with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()):
+            await coordinator.async_power_off()
+        ws.release_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_hold_that_never_lands_is_released_and_fails(self) -> None:
+        coordinator, ws = self._armed(TVPowerState.ON, *(["on"] * 100))
+        clock = iter(range(0, 10_000))
+        with patch(
+            "samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()
+        ), patch(
+            "samsung_frame_art_v2.coordinator.time.monotonic",
+            side_effect=lambda: float(next(clock)),
+        ):
+            with pytest.raises(Exception):
+                await coordinator.async_power_off()
+        ws.release_key.assert_awaited_once_with("KEY_POWER")
+        # No click fallback: from ON a click only toggles into art mode.
+        ws.send_key.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_never_holds_against_an_unknown_panel(self) -> None:
-        coordinator = _local_coordinator()
-        _force(coordinator, TVPowerState.STANDBY)
-        ws = coordinator._ws_manager
-        ws.remote_connected = True
-        ws.hold_key = AsyncMock(return_value=True)
-        ws.send_key = AsyncMock(return_value=True)
-
+        coordinator, ws = self._armed(TVPowerState.STANDBY)
         with pytest.raises(Exception):
             await coordinator.async_power_off()
-        ws.hold_key.assert_not_awaited()
+        ws.press_key.assert_not_awaited()
 
 
 class TestWakeOnLan:
@@ -331,10 +367,24 @@ class TestWakeOnLan:
 
     def test_send_wol_targets_the_broadcast(self) -> None:
         coordinator = _local_coordinator()
-        with patch("samsung_frame_art_v2.coordinator.wakeonlan") as wol:
+        with patch("samsung_frame_art_v2.coordinator.wakeonlan") as wol, patch(
+            "samsung_frame_art_v2.coordinator.time.sleep"
+        ):
             coordinator._send_wol(["192.168.1.255"])
         targets = [c.kwargs.get("ip_address") for c in wol.send_magic_packet.call_args_list]
-        assert targets == [None, "192.168.1.255", "192.168.1.100"]
+        assert targets == [None, "192.168.1.255", "192.168.1.100"] * WOL_PACKET_REPEATS
+
+    @pytest.mark.asyncio
+    async def test_dark_read_mid_wake_resends(self) -> None:
+        coordinator = _local_coordinator()
+        _force(coordinator, TVPowerState.POWERING_ON)
+        coordinator._async_wol_broadcasts = AsyncMock(return_value=["192.168.1.255"])
+        _reads(coordinator, "standby")
+        await coordinator._async_poll_local_power()
+        coordinator.hass.async_add_executor_job.assert_awaited_once_with(
+            coordinator._send_wol, ["192.168.1.255"]
+        )
+        assert coordinator._state_machine.state == TVPowerState.POWERING_ON
 
     @pytest.mark.asyncio
     async def test_power_on_wakes_with_the_broadcast(self) -> None:
@@ -385,9 +435,9 @@ class TestRebindOntoSmartThings:
         coordinator.hass.async_create_task.assert_not_called()
 
 
-class TestHoldKey:
+class TestPressReleaseKey:
     @pytest.mark.asyncio
-    async def test_press_then_release(self) -> None:
+    async def test_press_and_release_commands(self) -> None:
         from samsung_frame_art_v2.api.websocket import WebSocketConfig, WebSocketManager
 
         manager = WebSocketManager(MagicMock(), WebSocketConfig(host="127.0.0.1"))
@@ -395,21 +445,20 @@ class TestHoldKey:
         sent = []
 
         async def _send(command, what):
-            sent.append(command.params["Cmd"])
+            sent.append((command.params["Cmd"], command.params["DataOfCmd"]))
             return True
 
         manager._send_remote_command = _send
-        with patch("samsung_frame_art_v2.api.websocket.asyncio.sleep", AsyncMock()) as sleep:
-            assert await manager.hold_key("KEY_POWER", 3.5) is True
-        assert sent == ["Press", "Release"]
-        sleep.assert_awaited_once_with(3.5)
+        assert await manager.press_key("KEY_POWER") is True
+        assert await manager.release_key("KEY_POWER") is True
+        assert sent == [("Press", "KEY_POWER"), ("Release", "KEY_POWER")]
 
     @pytest.mark.asyncio
-    async def test_failed_press_sends_no_release(self) -> None:
+    async def test_not_connected_sends_nothing(self) -> None:
         from samsung_frame_art_v2.api.websocket import WebSocketConfig, WebSocketManager
 
         manager = WebSocketManager(MagicMock(), WebSocketConfig(host="127.0.0.1"))
-        manager._remote_transport_ready = MagicMock(return_value=True)
-        manager._send_remote_command = AsyncMock(return_value=False)
-        assert await manager.hold_key("KEY_POWER", 3.5) is False
-        manager._send_remote_command.assert_awaited_once()
+        manager._remote_transport_ready = MagicMock(return_value=False)
+        manager._send_remote_command = AsyncMock()
+        assert await manager.press_key("KEY_POWER") is False
+        manager._send_remote_command.assert_not_awaited()

@@ -22,5 +22,5 @@
     "websockets>=13.0",
     "wakeonlan>=3.3.0"
   ],
-  "version": "3.5.1"
+  "version": "3.5.2"
 }

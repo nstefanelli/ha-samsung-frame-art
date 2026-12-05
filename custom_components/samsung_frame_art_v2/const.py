@@ -69,9 +69,16 @@ REST_API_TIMEOUT = 1.0
 DEFAULT_LOCAL_POWER_POLLING = True
 LOCAL_POWER_TIMEOUT = 3.0
 LOCAL_UNREACHABLE_OFF_POLLS = 2
-# A held KEY_POWER powers a Frame fully off from TV *and* from art mode (a
-# short press only toggles between the two). Verified live on an LS03B.
-LOCAL_POWER_OFF_HOLD_SECONDS = 3.5
+# Local power-off (v3.5.2): press KEY_POWER and keep it down until the TV's
+# own REST API stops saying "on" (an LS03B reaches standby ~4 s in), then
+# drop the session WITHOUT a release. A release that reaches a TV which has
+# already gone to standby is read as a fresh press and turns it back on
+# (observed live 2026-12-05 with a fixed 3.5 s hold).
+LOCAL_POWER_OFF_MAX_HOLD = 8.0
+LOCAL_POWER_OFF_POLL_INTERVAL = 0.5
+# Wake-on-LAN: each target gets this many packets. One packet did not wake a
+# half-awake LS03B (REST answering "standby"); a burst of three did.
+WOL_PACKET_REPEATS = 3
 MAX_CONNECTION_FAILURES = 3
 
 # Exponential backoff configuration (v3.0+)

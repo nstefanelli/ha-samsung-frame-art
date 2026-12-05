@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.2] - 2026-12-05
+
+Fixes from the first live run of local-only mode (LS03B, 2026-12-05).
+
+### Fixed
+
+- **Power off turned the TV straight back on.** The fixed 3.5 s KEY_POWER
+  hold released the key just after the TV had reached standby (~4 s), and
+  the TV read the release as a new press. The hold now lasts until the TV's
+  own REST API stops saying `on` (polled every 0.5 s, at most 8 s), and the
+  session is then dropped *without* a release — verified live: standby at
+  4.0 s, network down ~25 s later, stayed dark. A hold that never lands is
+  released and the power-off fails, instead of falling back to a KEY_POWER
+  click (which only toggles a Frame into art mode).
+- **A turn-on right after setup was dropped.** One unanswered REST read
+  raised `UpdateFailed`, the entity went unavailable, and Home Assistant
+  skips service calls to unavailable entities. In local-only mode a silent
+  read below the off threshold now serves the last state.
+- **Wake-on-LAN could miss a half-awake TV.** A single magic packet did not
+  wake an LS03B whose REST API was already answering `standby`; a burst of
+  three did. Each target now gets 3 packets, and while a power-on is pending
+  every dark local read resends them (bounded by the 45 s transition
+  timeout).
+
+### Changed
+
+- `WebSocketManager.hold_key()` is replaced by `press_key()` /
+  `release_key()`.
+
 ## [3.5.1] - 2026-12-05
 
 ### Fixed

@@ -28,8 +28,10 @@ unavailable:
   Assistant's own subnet that contains the TV, so a TV whose network stack is
   fully asleep still receives it. Home Assistant needs an interface on the
   TV's subnet for that (a second NIC or VLAN interface is enough).
-- **Power off**: a held KEY_POWER, which turns a Frame fully off from the TV
-  input and from art mode.
+- **Power off**: KEY_POWER held until the TV itself reports standby, then
+  the session is dropped without a key release (a release that reaches a TV
+  already in standby turns it back on). Works from the TV input and from art
+  mode.
 - **Power state**: the TV's own REST API (`PowerState` on port 8001), read once
   per update. A Frame that is fully off does not answer at all; two silent
   updates in a row count as off.
