@@ -43,6 +43,7 @@ from .api.art_mode import ArtModeAPI, ArtModeConfig
 from .const import (
     CONF_LOCAL_POWER_POLLING, DEFAULT_LOCAL_POWER_POLLING,
     LOCAL_POWER_TIMEOUT, LOCAL_UNREACHABLE_OFF_POLLS,
+    SOURCE_SEQUENCE_KEY_INTERVAL, SOURCE_SEQUENCE_MAX_STEPS, SOURCE_NOOP,
     LOCAL_POWER_OFF_MAX_HOLD, LOCAL_POWER_OFF_POLL_INTERVAL, WOL_PACKET_REPEATS,
     POWER_SOURCE_LOCAL,
     DOMAIN, CONF_HOST, CONF_MAC, CONF_PORT, CONF_TOKEN_FILE,
@@ -2205,6 +2206,63 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if not await self._ws_manager.send_key(key):
             raise CommandError("Failed to send remote key", command=key)
 
+    @staticmethod
+    def parse_key_sequence(spec: str) -> list[str | float]:
+        """Parse a source key sequence into keys and pauses (seconds).
+
+        `KEY_SOURCE+2000+KEY_LEFT*10+KEY_ENTER` ->
+        ['KEY_SOURCE', 2.0, 'KEY_LEFT' x10, 'KEY_ENTER']. Raises ValueError
+        on anything else, so a typo in the options fails the service call
+        instead of sending a partial sequence.
+        """
+        steps: list[str | float] = []
+        for raw in spec.split("+"):
+            token = raw.strip()
+            if not token:
+                raise ValueError(f"empty step in key sequence {spec!r}")
+            if token.isdigit():
+                steps.append(int(token) / 1000)
+                continue
+            key, _, count = token.partition("*")
+            key = key.strip().upper()
+            if not key.startswith("KEY_") or not key[4:].replace("_", "").isalnum():
+                raise ValueError(f"bad key {token!r} in key sequence {spec!r}")
+            repeats = int(count) if count.strip() else 1
+            if repeats < 1:
+                raise ValueError(f"bad repeat {token!r} in key sequence {spec!r}")
+            steps.extend([key] * repeats)
+        if len(steps) > SOURCE_SEQUENCE_MAX_STEPS:
+            raise ValueError(f"key sequence {spec!r} is too long")
+        return steps
+
+    async def _async_send_key_sequence(self, spec: str) -> None:
+        """Send a single key or a `+`-joined key sequence (v3.6)."""
+        try:
+            steps = self.parse_key_sequence(spec)
+        except ValueError as err:
+            raise CommandError(str(err), command="select_source") from err
+        if (
+            not self._ws_manager.remote_connected
+            and self.tv_state in (TVState.ON, TVState.ART_MODE)
+        ):
+            # A user-requested switch on a lit panel may open the session.
+            await self._ws_manager.connect()
+        async with self._command_lock:
+            await self._debounce_locked()
+            first = True
+            for step in steps:
+                if isinstance(step, float):
+                    await asyncio.sleep(step)
+                    continue
+                if not first:
+                    await asyncio.sleep(SOURCE_SEQUENCE_KEY_INTERVAL)
+                first = False
+                if not await self._ws_manager.send_key(step):
+                    raise CommandError(
+                        f"Failed to send {step} in source sequence", command=step
+                    )
+            self._last_command_time = time.monotonic()
+
     async def _debounce_command(self) -> None:
         """Space commands out.
 
@@ -2323,10 +2381,14 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 await self.async_request_refresh()
                 return
 
-        # Fallback to key
-        key = self._default_source_list.get(source)
-        if key and key.startswith("KEY_"):
-            await self.async_send_key(key)
+        # Fallback to the configured key, key sequence or NOOP (v3.6).
+        key = (self._default_source_list.get(source) or "").strip()
+        if key.upper() == SOURCE_NOOP:
+            self._current_source = source
+            self.async_update_listeners()
+            return
+        if key.startswith("KEY_"):
+            await self._async_send_key_sequence(key)
             self._current_source = source
             await self.async_request_refresh()
             return

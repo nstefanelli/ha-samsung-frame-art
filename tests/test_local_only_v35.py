@@ -462,3 +462,79 @@ class TestPressReleaseKey:
         manager._send_remote_command = AsyncMock()
         assert await manager.press_key("KEY_POWER") is False
         manager._send_remote_command.assert_not_awaited()
+
+
+class TestSourceKeySequences:
+    """v3.6: switch inputs by driving the source bar."""
+
+    def test_parse(self) -> None:
+        steps = SamsungFrameCoordinator.parse_key_sequence(
+            "KEY_SOURCE+2000+KEY_LEFT*3+key_right*2+KEY_ENTER"
+        )
+        assert steps == [
+            "KEY_SOURCE", 2.0, "KEY_LEFT", "KEY_LEFT", "KEY_LEFT",
+            "KEY_RIGHT", "KEY_RIGHT", "KEY_ENTER",
+        ]
+
+    def test_single_key_is_a_sequence_of_one(self) -> None:
+        assert SamsungFrameCoordinator.parse_key_sequence("KEY_HDMI1") == ["KEY_HDMI1"]
+
+    @pytest.mark.parametrize(
+        "spec",
+        ["KEY_SOURCE++KEY_ENTER", "KEY_LEFT*0", "LEFT*3", "KEY_LEFT*x",
+         "KEY_LEFT*99", "KEY_A; rm"],
+    )
+    def test_rejects_garbage(self, spec) -> None:
+        with pytest.raises(ValueError):
+            SamsungFrameCoordinator.parse_key_sequence(spec)
+
+    @staticmethod
+    def _coordinator(source_list: dict):
+        coordinator = _local_coordinator()
+        _force(coordinator, TVPowerState.ON)
+        coordinator._default_source_list = source_list
+        ws = coordinator._ws_manager
+        ws.remote_connected = True
+        ws.send_key = AsyncMock(return_value=True)
+        return coordinator, ws
+
+    @pytest.mark.asyncio
+    async def test_select_source_sends_the_sequence_in_order(self) -> None:
+        coordinator, ws = self._coordinator(
+            {"Matrix": "KEY_SOURCE+2000+KEY_LEFT*2+KEY_RIGHT+KEY_ENTER"}
+        )
+        sleep = AsyncMock()
+        with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", sleep):
+            await coordinator.async_select_source("Matrix")
+        assert [c.args[0] for c in ws.send_key.await_args_list] == [
+            "KEY_SOURCE", "KEY_LEFT", "KEY_LEFT", "KEY_RIGHT", "KEY_ENTER",
+        ]
+        assert 2.0 in [c.args[0] for c in sleep.await_args_list]
+        assert coordinator.current_source == "Matrix"
+
+    @pytest.mark.asyncio
+    async def test_noop_sends_nothing(self) -> None:
+        coordinator, ws = self._coordinator({"PC": "NOOP"})
+        await coordinator.async_select_source("PC")
+        ws.send_key.assert_not_awaited()
+        assert coordinator.current_source == "PC"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_key_fails_the_switch(self) -> None:
+        from samsung_frame_art_v2.core.errors import CommandError
+
+        coordinator, ws = self._coordinator({"Matrix": "KEY_SOURCE+KEY_ENTER"})
+        ws.send_key = AsyncMock(side_effect=[True, False])
+        with patch("samsung_frame_art_v2.coordinator.asyncio.sleep", AsyncMock()):
+            with pytest.raises(CommandError):
+                await coordinator.async_select_source("Matrix")
+        assert coordinator.current_source != "Matrix"
+
+    @pytest.mark.asyncio
+    async def test_bad_spec_sends_nothing(self) -> None:
+        from samsung_frame_art_v2.core.errors import CommandError
+
+        coordinator, ws = self._coordinator({"Matrix": "KEY_SOURCE+KEY_LEFT*0"})
+        with pytest.raises(CommandError):
+            await coordinator.async_select_source("Matrix")
+        ws.send_key.assert_not_awaited()

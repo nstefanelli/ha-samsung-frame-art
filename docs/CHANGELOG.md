@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-05
+
+### Added — input switching without SmartThings
+
+Measured live on an LS03B: the discrete `KEY_HDMI1`-`KEY_HDMI4` keys are
+accepted and ignored, the IPControl UPnP service (port 9110, same-subnet
+only) publishes no actions and rejects guessed ones, and `ed.installedApp.get`
+/ `ed.edenApp.get` get no answer. The source bar is the one local route.
+
+- Source-list values may now be key **sequences**:
+  `KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER` — `+` joins keys sent
+  0.5 s apart (keys 350 ms apart were dropped live), `*N` repeats, a bare
+  number pauses in ms. Parsed strictly: a malformed value fails the service
+  call before anything is sent. Sent under the command lock so another
+  command cannot interleave.
+- `NOOP` accepts a source without sending anything (an input the TV never
+  leaves, e.g. an HDMI matrix feed) — so automations that always select it
+  keep working without SmartThings.
+- A source switch on a lit panel opens the remote session if it is down.
+
 ## [3.5.2] - 2026-12-05
 
 Fixes from the first live run of local-only mode (LS03B, 2026-12-05).

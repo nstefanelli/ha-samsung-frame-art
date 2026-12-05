@@ -69,6 +69,16 @@ REST_API_TIMEOUT = 1.0
 DEFAULT_LOCAL_POWER_POLLING = True
 LOCAL_POWER_TIMEOUT = 3.0
 LOCAL_UNREACHABLE_OFF_POLLS = 2
+# Source key sequences (v3.6). Recent Frames ignore KEY_HDMI1-4; the only
+# local way to change input is driving the source bar: open it, anchor at
+# the left end, step right, Enter. A source-list value such as
+#   KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER
+# is sent key by key: `*N` repeats, a bare number pauses that many ms.
+# `NOOP` accepts the source without sending anything (an input the TV never
+# leaves). Keys closer than ~350 ms apart were dropped live (LS03B).
+SOURCE_SEQUENCE_KEY_INTERVAL = 0.5
+SOURCE_SEQUENCE_MAX_STEPS = 60
+SOURCE_NOOP = "NOOP"
 # Local power-off (v3.5.2): press KEY_POWER and keep it down until the TV's
 # own REST API stops saying "on" (an LS03B reaches standby ~4 s in), then
 # drop the session WITHOUT a release. A release that reaches a TV which has

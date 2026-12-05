@@ -61,7 +61,8 @@
           "local_power_polling": "Read power state from the TV when SmartThings is unavailable"
         },
         "data_description": {
-          "local_power_polling": "Local-only mode reads the TV's REST API once per update to tell on from off. Turn this off if a TV wakes up by itself; the state then only updates when you send a command."
+          "local_power_polling": "Local-only mode reads the TV's REST API once per update to tell on from off. Turn this off if a TV wakes up by itself; the state then only updates when you send a command.",
+          "source_list_text": "One source per line as Name=VALUE. VALUE is a key (KEY_HDMI1), a key sequence joined with + where KEY_X*N repeats a key and a bare number pauses that many ms (KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER), or NOOP to accept the source without sending anything."
         }
       }
     }

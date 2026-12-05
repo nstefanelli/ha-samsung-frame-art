@@ -50,6 +50,29 @@ answers every connection with `ms.channel.timeOut` and never shows the
 
 Adding a *new* TV still requires SmartThings during setup.
 
+### Switching inputs without SmartThings
+
+Recent Frames ignore the discrete `KEY_HDMI1`-`KEY_HDMI4` keys, so input
+switching drives the TV's source bar instead. In the integration's options,
+each source line is `Name=VALUE`, where VALUE is a single key, a key
+sequence, or `NOOP`:
+
+```
+Apple TV=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*5+KEY_ENTER
+Matrix=KEY_SOURCE+2000+KEY_LEFT*10+KEY_RIGHT*4+KEY_ENTER
+PC=NOOP
+```
+
+`+` joins keys (sent 0.5 s apart), `KEY_X*N` repeats a key, and a bare number
+pauses that many milliseconds. Anchor at the left end of the bar with plenty
+of `KEY_LEFT`s so the sequence works whatever input the TV is on — note that
+the bar's leftmost stop is the `<` arrow, one before SmartThings. Count the
+items once with the TV in front of you; the sequence breaks if the bar's order
+changes (a device added or removed before the target). `NOOP` accepts a source
+the TV never has to leave, e.g. the single input an HDMI matrix feeds. Without
+SmartThings the TV cannot report its input, so the current source is the last
+one Home Assistant selected.
+
 ## Installation
 
 ### HACS (Recommended)
