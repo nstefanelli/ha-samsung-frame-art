@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.5] - 2026-12-05
+
+### Fixed
+
+- **Input switches from AV scripts were ignored.** Live on an LS03B: an AV
+  script's `turn_on` (IP Control powerOn + 9 WoL packets to an
+  already-on TV) followed 1.6 s later by `select_source` — the TV answered
+  `inputSourceControl` "OK" and stayed on the old input; the same happened
+  right after leaving art mode. Two changes:
+  - `turn_on` on a TV that is already on (REST `on`, not in art) is a
+    no-op.
+  - An IP Control input switch is verified: the input is read back every
+    0.5 s and re-sent every 2 s until the TV reports it (up to 6 s; a
+    switch that never lands fails the call). While it is in flight the
+    media player reports `pending_command: select_source`, which AV sync
+    automations already wait on, so they no longer "correct" the room to
+    the transient old input.
+
 ## [3.7.4] - 2026-12-05
 
 ### Fixed

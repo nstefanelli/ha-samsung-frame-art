@@ -146,6 +146,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # when the last read got no answer or none was made. IP Control
         # power-on is only tried while the TV's network is known to be awake.
         self._last_local_power_state: str | None = None
+        self._source_switch_pending = False
 
         # IP Control (v3.7). None when the entry was never paired.
         token = entry.data.get(CONF_IP_CONTROL_TOKEN)
@@ -348,6 +349,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     @property
     def pending_command(self) -> str | None:
         """The command whose confirmation the coordinator is waiting on."""
+        if self._source_switch_pending:
+            # v3.7.5: an input switch is not done until the TV reports the
+            # new input; AV sync automations wait on this attribute.
+            return "select_source"
         return {
             TVPowerState.POWERING_ON: "power_on",
             TVPowerState.POWERING_OFF: "power_off",
@@ -1254,6 +1259,48 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if mute in ("muteOn", "muteOff"):
             self._is_muted = mute == "muteOn"
 
+    async def _async_verify_input(self, client, target: str) -> None:
+        """Wait until the TV itself reports `target`, re-sending as needed.
+
+        The TV answers inputSourceControl "OK" yet ignores it when it lands
+        right after another command (an art exit, a powerOn to a lit TV) —
+        seen live 2026-12-05 (v3.7.5). Read back every 0.5 s; re-send every
+        2 s; give up after IP_CONTROL_INPUT_RETRY_TIMEOUT.
+        """
+        deadline = time.monotonic() + IP_CONTROL_INPUT_RETRY_TIMEOUT
+        last_send = time.monotonic()
+        while True:
+            await asyncio.sleep(IP_CONTROL_INPUT_RETRY_INTERVAL)
+            try:
+                current = await client.get_input()
+            except IPControlMethodUnavailable:
+                current = None
+            if isinstance(current, str) and current.strip().upper() == target:
+                return
+            if self._state_machine.state in (
+                TVPowerState.POWERING_OFF,
+                TVPowerState.OFF,
+            ):
+                raise CommandError(
+                    f"TV is powering off; not selecting {target}",
+                    command="select_source",
+                )
+            now = time.monotonic()
+            if now >= deadline:
+                raise CommandError(
+                    f"The TV accepted {target} but stayed on {current}",
+                    command="select_source",
+                )
+            if now - last_send >= 2.0:
+                _LOGGER.debug(
+                    "%s still on %s; re-sending %s", self._host, current, target
+                )
+                try:
+                    await client.set_input(target)
+                except IPControlMethodUnavailable:
+                    pass
+                last_send = now
+
     async def _async_ip_select_input(self, source: str, value: str) -> None:
         """Switch to an IP Control input, leaving art mode first if needed.
 
@@ -1279,6 +1326,8 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             self._revoke_art_confirmation()
             self._state_machine.process_event(StateEvent.CMD_EXIT_ART_MODE)
 
+        self._source_switch_pending = True
+        self.async_update_listeners()
         try:
             async with self._command_lock:
                 await self._debounce_locked()
@@ -1307,6 +1356,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                         if time.monotonic() >= deadline:
                             raise
                         await asyncio.sleep(IP_CONTROL_INPUT_RETRY_INTERVAL)
+                await self._async_verify_input(client, target)
                 self._last_command_time = time.monotonic()
         except IPControlUnauthorized as err:
             self._note_ip_control_unauthorized()
@@ -1324,6 +1374,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 f"Failed to select {target} over IP Control: {err}",
                 command="select_source",
             ) from err
+        finally:
+            self._source_switch_pending = False
+            self.async_update_listeners()
         self._ip_input_source = target
 
     async def _async_discover_mac(self) -> None:
@@ -1463,6 +1516,15 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # can outlive the panel going dark. Ask the panel-state question
         # directly (C1). An unconfirmed panel simply falls through to the
         # real power-on below, which reaches a lit art panel just as well.
+        if (
+            self._state_machine.state == TVPowerState.ON
+            and self._last_local_power_state == "on"
+        ):
+            # Already on, on an input (v3.7.5). Re-sending powerOn + WoL to a
+            # lit TV made it drop an input switch issued right after —
+            # exactly what AV scripts do (turn_on, then select_source).
+            _LOGGER.debug("%s is already on; turn_on is a no-op", self._host)
+            return
         if self.art_panel_confirmed:
             if self.ip_control_ready and self._ip_control is not None:
                 try:

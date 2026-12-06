@@ -299,6 +299,15 @@ def _client() -> MagicMock:
     client.get_tv_states = AsyncMock(
         return_value={"inputSource": "HDMI2", "volume": 11, "mute": "muteOff"}
     )
+    # v3.7.5 verifies a switch by reading it back: behave like the TV and
+    # report whatever input was last set.
+    client.current_input = "HDMI2"
+
+    async def _get_input():
+        args = client.set_input.await_args
+        return args.args[0] if args else client.current_input
+
+    client.get_input = AsyncMock(side_effect=_get_input)
     return client
 
 
