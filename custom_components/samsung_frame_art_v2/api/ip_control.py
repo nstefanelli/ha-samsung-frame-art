@@ -45,11 +45,11 @@ IP_CONTROL_PAIRING_TIMEOUT = 75.0
 # Values `inputSourceControl` accepts that this integration maps from the
 # options source list. A source-list value equal to one of these (case
 # insensitive) is switched over IP Control instead of remote keys.
-IP_CONTROL_INPUTS = ("TV", "HDMI1", "HDMI2", "HDMI3", "HDMI4")
+IP_CONTROL_INPUTS = ("TV",)
 # Newer Frames (e.g. the 2025 LS03FW) number past 4: the panel's own port
 # reports as HDMI5 next to the One Connect box's HDMI1-4 (v3.7.3). Accept any
 # HDMI<n>; the TV itself rejects a port it does not have (-32002 "Failed").
-_HDMI_INPUT = re.compile(r"^HDMI([1-9])$")
+_HDMI_INPUT = re.compile(r"^HDMI[1-9]$")
 
 _HEADERS = {
     "Accept": "application/json",
@@ -190,10 +190,12 @@ class IPControlClient:
     def url(self) -> str:
         return f"https://{self._host}:{self._port}/"
 
-    async def _post(self, body: dict[str, Any], timeout: float) -> Any:
+    async def _post(
+        self, body: dict[str, Any], timeout: float, *, retry_stale: bool = True
+    ) -> Any:
         method = body["method"]
         async with self._lock:
-            for attempt in (1, 2):
+            for attempt in ((1, 2) if retry_stale else (2,)):
                 try:
                     async with self._session.post(
                         self.url,
@@ -205,6 +207,12 @@ class IPControlClient:
                         status = resp.status
                         text = await resp.text()
                     break
+                except aiohttp.ClientConnectorError as err:
+                    # Never connected (refused / unreachable): retrying the
+                    # same address immediately only doubles the wait (v3.7.6).
+                    raise IPControlUnreachable(
+                        f"IP Control {method} got no answer: {type(err).__name__}"
+                    ) from None
                 except (
                     aiohttp.ServerDisconnectedError,
                     aiohttp.ClientOSError,
@@ -271,7 +279,10 @@ class IPControlClient:
             "method": "createAccessToken",
             "params": {},
         }
-        result = await self._post(body, timeout)
+        # No stale-connection retry for pairing (v3.7.6): a reset after the TV
+        # already showed or accepted the prompt would re-ask, and a second
+        # token revokes the first.
+        result = await self._post(body, timeout, retry_stale=False)
         token = result.get("AccessToken") if isinstance(result, dict) else None
         if not isinstance(token, str) or not token:
             raise IPControlError("Pairing returned no access token")

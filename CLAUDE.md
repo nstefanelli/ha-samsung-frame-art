@@ -132,7 +132,12 @@ custom_components/samsung_frame_art_v2/
 - **IP Control (1516) is only polled right after REST said `on` in the same
   update** (`_async_poll_ip_control()`), never while REST is silent or in
   standby, never mid power-off. IP Control *commands* are user-initiated;
-  `powerOn` is only tried when the last REST read answered. One request in
+  `powerOn` is always tried on a turn-on (bounded at 2 s, concurrently with
+  Wake-on-LAN — v3.7.4/v3.7.6; the 2025 Frame's REST goes silent for seconds
+  after power-off while 1516 stays up, and that model ignores WoL). A turn-on
+  to a TV freshly confirmed on (REST `on`, art off) sends nothing. Input
+  switches are read back and re-sent under one ~6 s deadline, with
+  `pending_command: select_source` meanwhile. One request in
   flight per TV (client lock), `Connection: close`, ~5 s timeouts (pairing
   75 s). Never log the token; it is in diagnostics `TO_REDACT`.
 - Samsung TVs refuse the remote-control WebSocket from clients outside

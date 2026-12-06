@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.6] - 2026-12-06
+
+Fixes from a code review of v3.7.2-v3.7.5.
+
+### Fixed
+
+- **turn_on could do nothing on a TV that had just gone dark or to art.** The
+  v3.7.5 no-op trusted state up to a poll interval old (e.g. the physical
+  remote sent the TV to standby). It now re-reads REST and the IP Control art
+  state first: only a TV freshly confirmed on with art off is left alone; a
+  fresh art sighting takes the art-exit path; anything else powers on.
+- **Input read-back failures failed switches that had landed:** a read-back
+  timeout/error is now "unknown, keep checking" until the deadline.
+- **One deadline for send + verify** (was two back-to-back ~6 s windows
+  holding the command lock up to 12 s+), and the power-off check runs
+  before any read-back or re-send.
+- **`pending_command`:** a state-machine transition (`exit_art_mode`,
+  `power_on`, ...) now wins over `select_source`, and overlapping switches use
+  a counter so one finishing cannot clear another's marker.
+- **Wake-on-LAN no longer waits behind IP Control powerOn** (they run
+  concurrently): every deep-sleep wake was up to 2 s slower.
+- **IP Control retry:** a refused/unreachable connection is not retried, and
+  pairing (`createAccessToken`) is never retried — a second request could
+  re-prompt or mint a token that revokes the first.
+- Docs: the CLAUDE.md invariant and `async_power_on` docstring described the
+  pre-v3.7.4 power-on gate; the power-on failure reason and the
+  `select_source` docstring (HDMI1-HDMI9) are corrected; valid input names
+  have one source of truth.
+
 ## [3.7.5] - 2026-12-05
 
 ### Fixed

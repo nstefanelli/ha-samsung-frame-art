@@ -738,6 +738,29 @@ class TestStaleConnectionRetry:
         assert len(session.calls) == 2
 
     @pytest.mark.asyncio
+    async def test_refused_connections_are_not_retried(self) -> None:
+        """v3.7.6: never connected -> retrying only doubles the wait."""
+        import os
+        from aiohttp.client_reqrep import ConnectionKey
+
+        key = ConnectionKey("192.168.1.30", 1516, True, True, None, None, None)
+        refused = aiohttp.ClientConnectorError(key, OSError(111, os.strerror(111)))
+        client, session = self._client(refused)
+        with pytest.raises(IPControlUnreachable):
+            await client.get_power()
+        assert len(session.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_pairing_is_never_retried(self) -> None:
+        """v3.7.6: a second createAccessToken would revoke the first token."""
+        client, session = self._client(
+            aiohttp.ServerDisconnectedError(), _ok({"AccessToken": "t" * 49})
+        )
+        with pytest.raises(IPControlUnreachable):
+            await client.async_create_access_token()
+        assert len(session.calls) == 1
+
+    @pytest.mark.asyncio
     async def test_timeouts_are_not_retried(self) -> None:
         client, session = self._client(asyncio.TimeoutError())
         with pytest.raises(IPControlUnreachable):

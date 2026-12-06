@@ -146,7 +146,9 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         # when the last read got no answer or none was made. IP Control
         # power-on is only tried while the TV's network is known to be awake.
         self._last_local_power_state: str | None = None
-        self._source_switch_pending = False
+        # Count, not bool (v3.7.6): overlapping switches must not clear each
+        # other's in-flight marker.
+        self._source_switch_pending = 0
 
         # IP Control (v3.7). None when the entry was never paired.
         token = entry.data.get(CONF_IP_CONTROL_TOKEN)
@@ -349,16 +351,21 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     @property
     def pending_command(self) -> str | None:
         """The command whose confirmation the coordinator is waiting on."""
-        if self._source_switch_pending:
-            # v3.7.5: an input switch is not done until the TV reports the
-            # new input; AV sync automations wait on this attribute.
-            return "select_source"
-        return {
+        transition = {
             TVPowerState.POWERING_ON: "power_on",
             TVPowerState.POWERING_OFF: "power_off",
             TVPowerState.ENTERING_ART_MODE: "enter_art_mode",
             TVPowerState.EXITING_ART_MODE: "exit_art_mode",
         }.get(self._state_machine.state)
+        if transition is not None:
+            # A state-machine transition wins (v3.7.6): consumers such as the
+            # art switch's optimistic state wait on these exact values.
+            return transition
+        if self._source_switch_pending:
+            # v3.7.5: an input switch is not done until the TV reports the
+            # new input; AV sync automations wait on this attribute.
+            return "select_source"
+        return None
 
     @property
     def tv_state(self) -> TVState:
@@ -1259,32 +1266,42 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
         if mute in ("muteOn", "muteOff"):
             self._is_muted = mute == "muteOn"
 
-    async def _async_verify_input(self, client, target: str) -> None:
+    async def _async_verify_input(
+        self, client, target: str, deadline: float
+    ) -> None:
         """Wait until the TV itself reports `target`, re-sending as needed.
 
         The TV answers inputSourceControl "OK" yet ignores it when it lands
         right after another command (an art exit, a powerOn to a lit TV) —
-        seen live 2026-12-05 (v3.7.5). Read back every 0.5 s; re-send every
-        2 s; give up after IP_CONTROL_INPUT_RETRY_TIMEOUT.
+        seen live 2026-12-05 (v3.7.5). Read back every 0.5 s and re-send
+        every 2 s, under the SAME deadline as the send loop (v3.7.6), so one
+        switch holds the command lock for at most ~6 s. A read-back that
+        times out or fails is "unknown", not a failed switch (the switch may
+        well have landed); only a rejected token propagates.
         """
-        deadline = time.monotonic() + IP_CONTROL_INPUT_RETRY_TIMEOUT
         last_send = time.monotonic()
+        current: str | None = None
         while True:
             await asyncio.sleep(IP_CONTROL_INPUT_RETRY_INTERVAL)
-            try:
-                current = await client.get_input()
-            except IPControlMethodUnavailable:
-                current = None
-            if isinstance(current, str) and current.strip().upper() == target:
-                return
             if self._state_machine.state in (
                 TVPowerState.POWERING_OFF,
                 TVPowerState.OFF,
             ):
+                # Checked BEFORE any further I/O: never talk to a TV that is
+                # going down (v3.7.1/v3.7.6).
                 raise CommandError(
                     f"TV is powering off; not selecting {target}",
                     command="select_source",
                 )
+            try:
+                current = await client.get_input()
+            except IPControlUnauthorized:
+                raise
+            except IPControlError as err:
+                _LOGGER.debug("Input read-back on %s failed: %s", self._host, err)
+                current = None
+            if isinstance(current, str) and current.strip().upper() == target:
+                return
             now = time.monotonic()
             if now >= deadline:
                 raise CommandError(
@@ -1297,8 +1314,10 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 )
                 try:
                     await client.set_input(target)
-                except IPControlMethodUnavailable:
-                    pass
+                except IPControlUnauthorized:
+                    raise
+                except IPControlError as err:
+                    _LOGGER.debug("Input re-send on %s failed: %s", self._host, err)
                 last_send = now
 
     async def _async_ip_select_input(self, source: str, value: str) -> None:
@@ -1326,7 +1345,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
             self._revoke_art_confirmation()
             self._state_machine.process_event(StateEvent.CMD_EXIT_ART_MODE)
 
-        self._source_switch_pending = True
+        self._source_switch_pending += 1
         self.async_update_listeners()
         try:
             async with self._command_lock:
@@ -1356,7 +1375,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                         if time.monotonic() >= deadline:
                             raise
                         await asyncio.sleep(IP_CONTROL_INPUT_RETRY_INTERVAL)
-                await self._async_verify_input(client, target)
+                await self._async_verify_input(client, target, deadline)
                 self._last_command_time = time.monotonic()
         except IPControlUnauthorized as err:
             self._note_ip_control_unauthorized()
@@ -1375,7 +1394,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 command="select_source",
             ) from err
         finally:
-            self._source_switch_pending = False
+            self._source_switch_pending -= 1
             self.async_update_listeners()
         self._ip_input_source = target
 
@@ -1505,26 +1524,46 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
     async def async_power_on(self) -> None:
         """Turn on the TV.
 
-        From a confirmed-lit art panel this means "leave art mode": IP
-        Control artModeOff when paired, else KEY_POWER over the remote
-        channel. Otherwise: IP Control powerOn when paired and the TV's
-        network answered the last REST read (network standby — from deep
-        sleep port 1516 answers nothing), then ALWAYS Wake-on-LAN, which is
-        what reaches a TV whose network is down.
+        A TV freshly confirmed on (REST `on`, art off) is left alone. From a
+        confirmed-lit art panel this means "leave art mode": IP Control
+        artModeOff when paired, else KEY_POWER over the remote channel.
+        Otherwise IP Control powerOn (when paired; bounded, it only reaches a
+        TV whose network is up) and Wake-on-LAN (what reaches a TV whose
+        network is down) are sent concurrently.
         """
         # A remembered ART_MODE is not licence to dispatch exit-art-mode: it
         # can outlive the panel going dark. Ask the panel-state question
         # directly (C1). An unconfirmed panel simply falls through to the
         # real power-on below, which reaches a lit art panel just as well.
-        if (
-            self._state_machine.state == TVPowerState.ON
-            and self._last_local_power_state == "on"
-        ):
-            # Already on, on an input (v3.7.5). Re-sending powerOn + WoL to a
-            # lit TV made it drop an input switch issued right after —
-            # exactly what AV scripts do (turn_on, then select_source).
-            _LOGGER.debug("%s is already on; turn_on is a no-op", self._host)
-            return
+        if self._state_machine.state == TVPowerState.ON:
+            # Possibly already on, on an input (v3.7.5): re-sending powerOn +
+            # WoL to a lit TV made it drop an input switch issued right after
+            # — exactly what AV scripts do (turn_on, then select_source). But
+            # the cached state can be up to a poll interval old (the physical
+            # remote may have sent the TV to art or standby), so confirm it
+            # fresh before doing nothing (v3.7.6).
+            if await self._async_read_local_power_state() == "on":
+                art_now: bool | None = None
+                if self.ip_control_ready and self._ip_control is not None:
+                    try:
+                        art_now = await self._ip_control.get_art_mode()
+                    except IPControlUnauthorized:
+                        self._note_ip_control_unauthorized()
+                    except IPControlError as err:
+                        _LOGGER.debug("Art read on %s failed: %s", self._host, err)
+                elif (
+                    self._ws_manager.is_connected
+                    and self.art_mode_status == ArtModeStatus.OFF
+                ):
+                    art_now = False
+                if art_now is False:
+                    _LOGGER.debug("%s is already on; turn_on is a no-op", self._host)
+                    return
+                if art_now is True:
+                    # Lit art panel: record it like a poll would (ON ->
+                    # ART_MODE), so the art-exit path below is the turn-on.
+                    self._state_machine.process_event(StateEvent.POLL_ART_MODE)
+                    self._note_art_confirmed()
         if self.art_panel_confirmed:
             if self.ip_control_ready and self._ip_control is not None:
                 try:
@@ -1558,33 +1597,39 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                     self._host,
                 )
 
-        # Normal power on
-        ip_sent = False
-        # Always tried (bounded by IP_CONTROL_POWER_ON_TIMEOUT), even when the
-        # last REST read was silent (v3.7.4): the 2025 Frame's REST goes quiet
-        # for a few seconds after power-off while its network stays up, and a
-        # turn-on in that window skipped IP Control and relied on WoL, which
-        # that model ignores. A truly asleep TV just costs the timeout.
-        if self.ip_control_ready and self._ip_control is not None:
+        # Normal power on: IP Control powerOn and Wake-on-LAN go out
+        # CONCURRENTLY (v3.7.6). powerOn is always tried, even when the last
+        # REST read was silent (v3.7.4): the 2025 Frame's REST goes quiet for
+        # a few seconds after power-off while its network stays up, and that
+        # model ignores WoL. Awaiting it first delayed every deep-sleep WoL by
+        # up to IP_CONTROL_POWER_ON_TIMEOUT.
+        async def _ip_power_on() -> bool:
+            if not self.ip_control_ready or self._ip_control is None:
+                return False
             try:
                 await asyncio.wait_for(
                     self._ip_control.set_power(True),
                     timeout=IP_CONTROL_POWER_ON_TIMEOUT,
                 )
-                ip_sent = True
+                return True
             except IPControlUnauthorized:
                 self._note_ip_control_unauthorized()
             except (IPControlError, asyncio.TimeoutError, TimeoutError) as err:
                 _LOGGER.debug(
                     "IP Control powerOn on %s failed: %s", self._host, err
                 )
+            return False
 
-        wol_sent = 0
-        if self._mac:
+        async def _wol() -> int:
+            if not self._mac:
+                return 0
             broadcasts = await self._async_wol_broadcasts()
-            wol_sent = await self.hass.async_add_executor_job(
+            return await self.hass.async_add_executor_job(
                 self._send_wol, broadcasts
             )
+
+        ip_sent, wol_sent = await asyncio.gather(_ip_power_on(), _wol())
+        if self._mac:
             if wol_sent:
                 _LOGGER.info(
                     "Sent %d WoL packets to %s (%s)", wol_sent, self._mac, self._host
@@ -1597,10 +1642,12 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
                 reasons.append("every Wake-on-LAN send failed")
             if not self.ip_control_ready:
                 reasons.append("IP Control not paired")
-            elif self._last_local_power_state is None:
-                reasons.append("TV network asleep, IP Control powerOn not possible")
             else:
-                reasons.append("IP Control powerOn failed")
+                reasons.append(
+                    "IP Control powerOn got no answer (TV network asleep?)"
+                    if self._last_local_power_state is None
+                    else "IP Control powerOn failed"
+                )
             raise CommandError(
                 "Failed to power on TV: " + "; ".join(reasons), command="power_on"
             )
@@ -1950,7 +1997,7 @@ class SamsungFrameCoordinator(DataUpdateCoordinator):
 
         A source's value is one of:
         - `ART_MODE` (the "Art Mode" source): enter art mode,
-        - an IP Control input (`HDMI1`..`HDMI4`, `TV`): inputSourceControl,
+        - an IP Control input (`HDMI1`..`HDMI9`, `TV`): inputSourceControl,
           leaving art mode first — needs IP Control to be paired (v3.7),
         - `NOOP`: accept the source without sending anything (v3.6),
         - a key or `+` key sequence sent over the remote WebSocket (v3.6).
